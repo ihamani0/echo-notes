@@ -1,0 +1,74 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Echo Notes",
+  "mainBinaryName": "echonotes",
+  "version": "0.1.0",
+  "identifier": "com.echonotes.app",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "control",
+        "title": "Echo Notes",
+        "width": 720,
+        "height": 560,
+        "minWidth": 660,
+        "minHeight": 500,
+        "resizable": true,
+        "center": true,
+        "visible": true,
+        "focus": true
+      },
+      {
+        "label": "overlay",
+        "title": "Echo Notes Overlay",
+        "width": 480,
+        "height": 600,
+        "minWidth": 380,
+        "minHeight": 420,
+        "resizable": true,
+        "center": true,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": false,
+        "focus": false,
+        "visibleOnAllWorkspaces": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "devCsp": "default-src 'self' http://localhost:1420 ws://localhost:1420; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:1420; style-src 'self' 'unsafe-inline' http://localhost:1420; img-src 'self' asset: http://asset.localhost data:; font-src 'self' data: http://localhost:1420; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "category": "Productivity",
+    "shortDescription": "Ambient meeting notes for Windows",
+    "longDescription": "Echo Notes captures system audio, transcribes it in real time with Deepgram, and turns the transcript into structured meeting notes with OpenAI.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "resources/silero_vad.onnx": "silero_vad.onnx",
+      "resources/onnxruntime.dll": "onnxruntime.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

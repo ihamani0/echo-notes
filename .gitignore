@@ -1,0 +1,15 @@
+node_modules
+dist
+.DS_Store
+*.log
+
+src-tauri/target
+src-tauri/gen
+src-tauri/resources/silero_vad.onnx
+src-tauri/resources/onnxruntime.dll
+src-tauri/resources/onnxruntime-win-x64-1.20.0.zip
+src-tauri/resources/onnxruntime-win-x64-1.20.0
+
+.env
+.env.*
+!.env.example
