@@ -4,6 +4,9 @@ import type {
   AppConfig,
   AppInfo,
   AudioDeviceInfo,
+  CaptureDto,
+  OverlayMode,
+  ScreenSnapshot,
   SessionSnapshot,
   SessionStatus,
 } from "./types";
@@ -74,6 +77,58 @@ export function getAppInfo(): Promise<AppInfo> {
 
 export function takeStartupWarning(): Promise<string | null> {
   return invoke<string | null>("take_startup_warning");
+}
+
+export function captureScreen(): Promise<CaptureDto> {
+  return invoke<CaptureDto>("capture_screen");
+}
+
+export function ocrAndSolve(appendOcr: boolean): Promise<void> {
+  return invoke<void>("ocr_and_solve", { appendOcr });
+}
+
+export function getOcrText(): Promise<string> {
+  return invoke<string>("get_ocr_text");
+}
+
+export function clearOcrBuffer(): Promise<void> {
+  return invoke<void>("clear_ocr_buffer");
+}
+
+export function setOverlayMode(mode: OverlayMode): Promise<void> {
+  return invoke<void>("set_overlay_mode", { mode });
+}
+
+export function getOverlayMode(): Promise<OverlayMode> {
+  return invoke<OverlayMode>("get_overlay_mode");
+}
+
+export function enterScreenAssist(): Promise<void> {
+  return invoke<void>("enter_screen_assist");
+}
+
+export function exitScreenAssist(): Promise<void> {
+  return invoke<void>("exit_screen_assist");
+}
+
+export function screenSolve(): Promise<void> {
+  return invoke<void>("screen_solve");
+}
+
+export function screenAddPage(): Promise<void> {
+  return invoke<void>("screen_add_page");
+}
+
+export function screenReset(): Promise<void> {
+  return invoke<void>("screen_reset");
+}
+
+export function setScreenCoding(coding: boolean): Promise<boolean> {
+  return invoke<boolean>("set_screen_coding", { coding });
+}
+
+export function getScreenState(): Promise<ScreenSnapshot> {
+  return invoke<ScreenSnapshot>("get_screen_state");
 }
 
 export function quitApp(): Promise<void> {

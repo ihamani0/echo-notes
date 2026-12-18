@@ -7,6 +7,7 @@ import { AdvancedTab } from "./control/AdvancedTab";
 import { AudioTab } from "./control/AudioTab";
 import { GeneralTab } from "./control/GeneralTab";
 import { OverlayTab } from "./control/OverlayTab";
+import { ScreenTab } from "./control/ScreenTab";
 import { SessionTab } from "./control/SessionTab";
 import { Icon, type IconName } from "./Icon";
 import { StatusPill } from "./StatusPill";
@@ -27,6 +28,7 @@ const TABS: { id: ControlTab; label: string; icon: IconName }[] = [
   { id: "session", label: "Session", icon: "mic" },
   { id: "general", label: "General", icon: "settings" },
   { id: "audio", label: "Audio", icon: "volume" },
+  { id: "screen", label: "Screen Assist", icon: "monitor" },
   { id: "overlay", label: "Overlay", icon: "layers" },
   { id: "advanced", label: "Advanced", icon: "sliders" },
 ];
@@ -165,6 +167,9 @@ export function ControlWindow() {
     case "audio":
       content = <AudioTab draft={draft} update={update} />;
       break;
+    case "screen":
+      content = <ScreenTab draft={draft} update={update} />;
+      break;
     case "overlay":
       content = <OverlayTab draft={draft} update={update} />;
       break;
@@ -234,7 +239,7 @@ export function ControlWindow() {
               aria-current={active ? "page" : undefined}
               onClick={() => setTab(item.id)}
               className={cx(
-                "flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70",
+                "flex h-8 min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70",
                 active
                   ? "bg-white/[0.09] text-zinc-50 shadow-[0_1px_0_rgba(255,255,255,0.06)_inset,0_6px_16px_-8px_rgba(0,0,0,0.8)]"
                   : "text-zinc-500 hover:bg-white/[0.04] hover:text-zinc-200",

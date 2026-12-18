@@ -1,10 +1,14 @@
 mod audio;
+mod capture;
 mod commands;
 mod config;
+mod error;
 mod events;
 mod hotkey;
 mod llm;
+mod ocr;
 mod pipeline;
+mod qa;
 mod session;
 mod state;
 mod stt;
@@ -17,6 +21,42 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::Manager;
 
+/// Headless Screen Assist check used by CI and `--selftest --screen`:
+/// capture the primary display, run Windows OCR, and print only frame
+/// dimensions plus the recognized character count (never captured text).
+pub fn run_screen_selftest() -> i32 {
+    capture::init_dpi_awareness();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("SELFTEST_SCREEN_FAIL could not start the screen check runtime: {err}");
+            return 1;
+        }
+    };
+    let outcome = runtime.block_on(async {
+        let frame = capture::capture_primary().map_err(|err| err.to_string())?;
+        let width = frame.width;
+        let height = frame.height;
+        let ocr = ocr::recognize(frame, config::DEFAULT_SCREEN_LANGUAGE)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>((width, height, ocr.text.chars().count()))
+    });
+    match outcome {
+        Ok((width, height, chars)) => {
+            println!("SELFTEST_SCREEN_OK width={width} height={height} ocr_chars={chars}");
+            0
+        }
+        Err(err) => {
+            eprintln!("SELFTEST_SCREEN_FAIL {err}");
+            1
+        }
+    }
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -26,6 +66,8 @@ pub fn run() {
         .with_target(false)
         .compact()
         .init();
+
+    capture::init_dpi_awareness();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
@@ -49,6 +91,19 @@ pub fn run() {
             commands::get_app_info,
             commands::take_startup_warning,
             commands::quit_app,
+            commands::capture_screen,
+            commands::ocr_and_solve,
+            commands::get_ocr_text,
+            commands::clear_ocr_buffer,
+            commands::set_overlay_mode,
+            commands::get_overlay_mode,
+            commands::enter_screen_assist,
+            commands::exit_screen_assist,
+            commands::screen_solve,
+            commands::screen_add_page,
+            commands::screen_reset,
+            commands::set_screen_coding,
+            commands::get_screen_state,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -80,7 +135,7 @@ pub fn run() {
                 let _ = overlay.hide();
             }
 
-            if let Err(err) = hotkey::register(&handle, &cfg.global_shortcut) {
+            if let Err(err) = hotkey::register_all(&handle, &cfg, None) {
                 tracing::warn!("{err}");
                 if let Ok(mut warning) = state.startup_warning.lock() {
                     *warning = Some(err);

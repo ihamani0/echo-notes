@@ -10,9 +10,10 @@ It is built with **Tauri 2** (Rust backend, React + TypeScript frontend) and run
 - **Voice activity detection (Silero VAD)** — runs locally to skip silence before any audio leaves the machine.
 - **Live transcription (Deepgram)** — streaming speech-to-text with interim captions and punctuation.
 - **Streaming notes (OpenAI)** — after a recording stops, the transcript is summarized into Markdown notes (summary, key points, decisions, action items). Notes stream into the UI as they are written.
+- **Screen Assist (Visual Q&A)** — captures the **primary display** on Windows, recognizes on-screen text with the built-in Windows OCR engine, and streams an OpenAI answer over the captured frame in a full-screen overlay. The overlay shows word highlights, a cursor-following answer card, and controls labeled **Coding**, **Solve**, **Add page**, **Reset**, and **Exit**.
 - **Floating overlay** — always-on-top panel with timer, audio level meter, live captions, and notes. Click-through by default; can be unlocked from the tray menu or its own Lock button.
 - **Capture protection** — asks Windows to hide the overlay from screen shares and recordings.
-- **Global shortcut** — start or stop recording from anywhere (default `Ctrl + Shift + E`), configurable in Settings.
+- **Global shortcuts** — start or stop recording (default `Ctrl + Shift + E`), capture and solve with Screen Assist (`Ctrl + Shift + Q`), add a Screen Assist page (`Ctrl + Shift + W`), and switch between Screen Assist and the notes overlay (`Ctrl + Shift + 1`). All are configurable in Settings.
 - **Tray app** — closing the window keeps Echo Notes running in the system tray so shortcuts and recordings continue.
 - **Local files** — sessions are stored as JSONL, exports as Markdown, and settings in a local config file.
 
@@ -36,13 +37,15 @@ A GitHub Actions workflow (`.github/workflows/windows-build.yml`) builds the NSI
 
 The workflow also runs on pull requests, tags, and manual dispatch (**Run workflow**). Builds are pinned to pnpm 9.12.3 (from `package.json`), Node 20, and Rust 1.82.0.
 
+Before uploading the artifact, the workflow runs the app's Screen Assist selftest (`echonotes.exe --selftest --screen`) against the release build. It captures the primary display on the Windows runner, runs Windows OCR with the default `en-US` language, and prints `SELFTEST_SCREEN_OK width=<w> height=<h> ocr_chars=<n>`; the job fails if capture or OCR does not work.
+
 The installer is not code-signed, so Windows SmartScreen may show an "Unknown publisher" warning. Choose **More info → Run anyway**.
 
 ## Using Echo Notes
 
 1. **Add API keys** — on first launch the app opens on the **General** tab.
    - **Deepgram API key** (required for transcription): create one in the [Deepgram console](https://console.deepgram.com/).
-   - **OpenAI API key** (optional, needed for notes): create one at [platform.openai.com](https://platform.openai.com/api-keys). The default model is `gpt-4o-mini`; you can change it on the General tab.
+   - **OpenAI API key** (optional, needed for notes and Screen Assist Visual Q&A): create one at [platform.openai.com](https://platform.openai.com/api-keys). The default model is `gpt-4o-mini`; you can change it on the General tab.
    - Save with **Save changes** or `Ctrl + S`.
 2. **Record** — press **Start recording** or use the global shortcut (`Ctrl + Shift + E` by default). The overlay appears automatically while recording, showing elapsed time, audio level, and live captions.
 3. **Stop** — press the shortcut again or click **Stop recording**. The session is saved to disk. If an OpenAI key is set, notes begin generating automatically; otherwise you can generate them later from the Session tab.
@@ -55,6 +58,7 @@ The installer is not code-signed, so Windows SmartScreen may show an "Unknown pu
 | **Session** | Recording controls, live transcript, notes, and links to the latest session/export files. |
 | **General** | Deepgram and OpenAI API keys, OpenAI model, and the global shortcut recorder. |
 | **Audio** | Which playback device to capture (system default or a pinned output device). |
+| **Screen Assist** | Open or exit Screen Assist, Test capture, Screen Assist shortcuts, refresh rate, OCR language and buffer limit, word highlights, Visual Q&A prompt, and auto-solve. |
 | **Overlay** | Click-through mode, capture protection, background opacity with live preview, and Show/Hide overlay buttons. |
 | **Advanced** | Notes prompt, auto-export toggle, storage locations, app version, and Quit. |
 
@@ -62,7 +66,66 @@ The installer is not code-signed, so Windows SmartScreen may show an "Unknown pu
 
 - **Click-through** is on by default, so clicks pass through the overlay to the app underneath. To move, resize, or click the overlay, enable **Allow Overlay Mouse Input** from the tray menu (or uncheck Click-through in the Overlay tab and save). When the overlay accepts mouse input, a **Lock** button appears in its header to turn click-through back on.
 - While the overlay accepts mouse input and a recording is active, a **Stop** button is shown in the overlay header.
+- **Screen Assist** in the tray menu switches between Screen Assist and the notes overlay; **Capture & Solve** captures the primary display and starts a fresh answer, entering Screen Assist if needed.
 - **Closing the control window hides it to the tray.** Quit completely from the tray menu (**Quit Echo Notes**) or from **Advanced → Quit app…** in the control window.
+
+## Screen Assist (Visual Q&A)
+
+Screen Assist captures your **primary display**, recognizes on-screen text with the built-in Windows OCR engine, and streams an OpenAI answer over the captured frame in a full-screen overlay. It works alongside audio recording: notes recording, Deepgram transcription, and the notes overlay are unchanged.
+
+### What the overlay shows
+
+- The captured frame fills the primary display, with subtle boxes highlighting recognized words (toggle **Show word highlights** on the Screen Assist tab).
+- A cursor-following answer card streams and then shows the final Visual Q&A answer.
+- A control bar along the bottom has buttons labeled **Coding**, **Solve**, **Add page**, **Reset**, and **Exit**:
+  - **Coding** toggles code-focused answers for the current Screen Assist session.
+  - **Solve** captures a fresh frame, recognizes its text, and starts a new answer, replacing the current pages.
+  - **Add page** captures another frame and adds its recognized text to the current set of pages (up to 4 pages) before answering.
+  - **Reset** clears captured pages, recognized text, and the current answer.
+  - **Exit** leaves Screen Assist, returns the overlay to notes mode, and restores its previous position, size, click-through state, and visibility.
+
+### First use
+
+1. Add an **OpenAI API key** on the **General** tab and save. Capture and OCR work without a key, but Visual Q&A answers need one. Screen Assist uses the OpenAI model selected on the General tab.
+2. Open the **Screen Assist** tab and click **Test capture**. This captures the primary display once and reports the frame size in a toast without running OCR or sending anything to OpenAI.
+3. Click **Open Screen Assist**, choose **Screen Assist** from the tray menu, or press `Ctrl + Shift + 1` to switch to Screen Assist.
+4. Press `Ctrl + Shift + Q` (or **Solve** in the overlay) to capture the screen and stream an answer. Press `Ctrl + Shift + W` (or **Add page**) to include another capture in the next answer.
+
+Capture and OCR require **Windows 10/11 x64**. On other platforms, Screen Assist capture and OCR commands report that they are unsupported.
+
+### Hotkeys
+
+| Default shortcut | Action |
+| --- | --- |
+| `Ctrl + Shift + E` | Start or stop notes recording |
+| `Ctrl + Shift + Q` | Capture the primary display, recognize its text, and start a fresh answer |
+| `Ctrl + Shift + W` | Capture the primary display and add it as a page to the current answer |
+| `Ctrl + Shift + 1` | Switch between Screen Assist and the notes overlay |
+
+All four shortcuts are configurable on the **General** and **Screen Assist** tabs. Duplicate or unavailable combinations are rejected, and the previous shortcuts stay active.
+
+### Screen Assist settings
+
+| Setting | What it controls |
+| --- | --- |
+| **Open Screen Assist / Exit Screen Assist** | Enters or leaves the full-display Screen Assist overlay. |
+| **Test capture** | Captures the primary display once and reports the PNG frame size; does not run OCR or call OpenAI. |
+| **Capture & solve shortcut** | Global shortcut for a fresh capture and answer (default `Ctrl + Shift + Q`). |
+| **Add page shortcut** | Global shortcut for adding a capture page (default `Ctrl + Shift + W`). |
+| **Toggle Screen Assist shortcut** | Global shortcut for switching between Screen Assist and notes mode (default `Ctrl + Shift + 1`). |
+| **Auto-refresh rate** | How often the captured frame behind the overlay refreshes: every 2 seconds (0.5 fps), every second (1 fps, default), or every 0.5 seconds (2 fps). |
+| **OCR language** | Preferred Windows OCR language tag (default `en-US`). If that language is not available, Echo Notes falls back to your Windows profile languages, then `en-US`. |
+| **OCR buffer limit** | Maximum recognized characters kept across pages, from 500 to 10,000 (default 2,000). The newest text is kept when the limit is reached. |
+| **Show word highlights** | Draws subtle boxes over recognized words on the captured frame (on by default). |
+| **Auto-solve on capture** | When enabled, runs Solve after each periodic capture while Screen Assist is open (off by default). |
+| **Visual Q&A prompt** | System prompt sent with each answer; `{{text}}` is replaced with the recognized screen text. **Reset default** restores the built-in prompt. |
+
+### Privacy for Screen Assist
+
+- Captures and OCR run locally on your PC. Captured frames and recognized text are kept in memory while Screen Assist is active and are not written under `~/.echonotes/`.
+- During **Solve**, **Add page**, and **Auto-solve on capture**, the captured frame, recognized OCR text, and your Visual Q&A prompt (including the OpenAI key and model on the General tab) are sent to OpenAI to produce the answer. **Test capture** and periodic frame refreshes do not call OpenAI.
+- **Capture protection** on the Overlay tab also applies to the Screen Assist overlay. The overlay hides itself briefly while each capture is taken so it does not appear in its own frame.
+- Screen Assist captures the **primary display only**.
 
 ## How it works
 
@@ -78,8 +141,9 @@ WASAPI loopback (16 kHz mono)
 - **Audio capture** (`src-tauri/src/audio/`): captures the selected render endpoint or follows the Windows default output device, downmixes to mono, resamples to 16 kHz, and emits 20 ms frames.
 - **VAD** (`src-tauri/src/vad.rs`): runs the Silero VAD ONNX model locally via ONNX Runtime. If the model cannot run, Echo Notes falls back to streaming all audio so recording still works.
 - **Transcription** (`src-tauri/src/stt.rs`): streams 16-bit PCM to Deepgram (`nova-3`, `linear16`, 16 kHz) over a binary WebSocket with keep-alive messages.
-- **Notes** (`src-tauri/src/llm.rs`): calls the OpenAI chat completions API with streaming enabled and renders chunks as Markdown.
-- **Storage** (`src-tauri/src/session.rs`, `config.rs`): sessions are appended to `~/.echonotes/sessions/<id>.jsonl` as they are recorded; exports are written to `~/.echonotes/exports/<id>.md`.
+- **Notes** (`src-tauri/src/llm.rs`): shares a streaming OpenAI chat-completions client; notes generation renders chunks as Markdown.
+- **Screen Assist** (`src-tauri/src/capture.rs`, `ocr.rs`, `qa.rs`): captures the primary display, encodes PNG frames for the overlay, runs Windows OCR via WinRT, merges recognized text across up to 4 pages, and streams Visual Q&A answers from OpenAI using the captured frame and OCR text.
+- **Storage** (`src-tauri/src/session.rs`, `config.rs`): sessions are appended to `~/.echonotes/sessions/<id>.jsonl` as they are recorded; exports are written to `~/.echonotes/exports/<id>.md`. Screen Assist frames and OCR text are kept in memory only.
 
 ## Privacy and data
 
@@ -94,9 +158,9 @@ All application data stays under `~/.echonotes/` on your PC:
 Network traffic only goes to:
 
 - **Deepgram** — while recording, and only the audio segments that pass the VAD gate.
-- **OpenAI** — only when generating notes, and only the transcript text plus your notes prompt.
+- **OpenAI** — when generating notes (transcript text plus your notes prompt) and when Screen Assist answers a capture (captured frame, recognized OCR text, and your Visual Q&A prompt).
 
-The VAD model and screen-capture exclusion feature run entirely on your machine.
+Screen Assist capture and OCR run entirely on your machine. The VAD model and screen-capture exclusion feature also run locally.
 
 ## Notes on audio capture and capture protection
 
@@ -104,6 +168,7 @@ The VAD model and screen-capture exclusion feature run entirely on your machine.
 - With **System default output**, Echo Notes follows the current default playback device, including when it changes mid-recording. If you pin a specific device and it is disconnected, the app reports an error and you need to pick another output.
 - Protected content (for example some DRM audio) may be silent to loopback capture.
 - **Hide overlay from screen capture** uses `SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE` (supported on Windows 10 version 2004 and later) and falls back to `WDA_MONITOR` on older builds. Some third-party capture tools may still capture protected windows or may show a black rectangle where the overlay is.
+- Screen Assist uses the same capture protection setting for its full-display overlay and hides the overlay briefly while each capture is taken.
 
 ## Building locally on Windows
 
@@ -129,6 +194,16 @@ The installer is written to `src-tauri/target/release/bundle/nsis/`.
 
 `pnpm build` alone type-checks and builds the React frontend without compiling the Rust backend.
 
+To check primary-display capture and Windows OCR locally on Windows, run:
+
+```powershell
+./src-tauri/target/release/echonotes.exe --selftest --screen
+```
+
+It prints `SELFTEST_SCREEN_OK width=<w> height=<h> ocr_chars=<n>` and exits `0` on success, or prints `SELFTEST_SCREEN_FAIL <reason>` and exits `1`. The GitHub Actions workflow runs the same selftest after building the NSIS installer.
+
+Windows OCR uses the OCR language packs installed in Windows. The default `en-US` OCR language is present on standard Windows installs; to use another language, install its language pack and OCR feature, then choose the matching tag on the Screen Assist tab. If the preferred language is unavailable, Echo Notes falls back to your Windows profile languages, then `en-US`.
+
 ## Project structure
 
 ```
@@ -138,7 +213,10 @@ echo-notes/
 │   ├── fetch-resources.ps1               # downloads VAD model + ONNX Runtime (verified)
 │   └── generate-icons.py                 # regenerates app icons
 ├── src/                                  # React + TypeScript frontend
-│   ├── components/                       # control window tabs, overlay, shared UI
+│   ├── components/                       # control window tabs, overlays, shared UI
+│   │   ├── ScreenOverlay.tsx             # full-display Screen Assist overlay
+│   │   ├── OverlayWindow.tsx             # notes overlay / Screen Assist switch
+│   │   └── control/ScreenTab.tsx         # Screen Assist settings tab
 │   ├── hooks/useAppEvents.ts             # event subscriptions + startup hydration
 │   ├── lib/                              # formatting, clipboard, Tauri helpers
 │   ├── api.ts / types.ts                 # typed Tauri command wrappers
@@ -146,9 +224,12 @@ echo-notes/
 └── src-tauri/                            # Rust backend
     ├── src/
     │   ├── audio/                        # WASAPI loopback capture and resampling
+    │   ├── capture.rs                    # primary-display capture + PNG encoding
+    │   ├── ocr.rs                        # Windows OCR (WinRT)
+    │   ├── qa.rs                         # streaming Visual Q&A over captured pages
     │   ├── vad.rs                        # Silero VAD + speech gate
     │   ├── stt.rs                        # Deepgram WebSocket client
-    │   ├── llm.rs                        # OpenAI streaming notes
+    │   ├── llm.rs                        # shared OpenAI streaming client
     │   ├── pipeline.rs                   # recording lifecycle and overlay control
     │   ├── session.rs                    # JSONL sessions and Markdown exports
     │   ├── commands.rs                   # Tauri command handlers
@@ -168,3 +249,8 @@ echo-notes/
 - **No sound is transcribed** — Make sure audio is actually playing through the output device selected on the Audio tab. For a pinned device, confirm it is still connected.
 - **Recording stops with a device error** — Reconnect the output device or choose **System default output** on the Audio tab.
 - **The overlay is visible in a screen share** — Turn on **Hide overlay from screen capture** on the Overlay tab (requires Windows 10 2004 or later) and save.
+- **Screen Assist says OCR is unavailable, or no text is recognized** — Make sure the Windows language pack and OCR feature for the selected OCR language are installed. Open **Settings → Time & language → Language & region** (Windows 11) or **Time & language → Region & language** (Windows 10), open your language's options, install the language pack and OCR feature if offered, then choose the matching tag on the Screen Assist tab and save. The default `en-US` language works on standard Windows installs.
+- **Screen Assist reports that capture or OCR is unsupported** — Screen Assist capture and OCR require Windows 10/11 x64. On other platforms these commands are not available; audio recording and notes continue to work where supported.
+- **Visual Q&A asks for an OpenAI API key** — Add or replace the OpenAI key on the General tab and save, then press **Solve** again. Capture and OCR still work without a key.
+- **Screen Assist shows fewer pages than expected** — Screen Assist keeps up to 4 captured pages. Press **Reset** to clear the pages and start a new set.
+- **Screen Assist capture fails** — Screen Assist captures the primary display only. Make sure the primary display is active and not locked, then try **Test capture** on the Screen Assist tab.

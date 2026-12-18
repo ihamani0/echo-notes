@@ -2,5 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let selftest = args.iter().any(|arg| arg == "--selftest");
+    let screen = args.iter().any(|arg| arg == "--screen");
+    if selftest && screen {
+        std::process::exit(echonotes_lib::run_screen_selftest());
+    }
     echonotes_lib::run()
 }

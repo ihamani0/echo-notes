@@ -6,6 +6,7 @@ import { useAppStore } from "../store";
 import { Icon } from "./Icon";
 import { LevelMeter } from "./LevelMeter";
 import { MarkdownLite } from "./MarkdownLite";
+import { ScreenOverlay } from "./ScreenOverlay";
 import { isLivePhase } from "./StatusPill";
 import { ToastStack } from "./ToastStack";
 import { TranscriptList } from "./TranscriptList";
@@ -27,6 +28,7 @@ export function OverlayWindow() {
   const notesStreaming = useAppStore((state) => state.notesStreaming);
   const notesError = useAppStore((state) => state.notesError);
   const interactive = useAppStore((state) => state.interactive);
+  const overlayMode = useAppStore((state) => state.overlayMode);
   const pushToast = useAppStore((state) => state.pushToast);
 
   const [stopping, setStopping] = useState(false);
@@ -65,6 +67,10 @@ export function OverlayWindow() {
     const el = notesRef.current;
     if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
   }, [notes, notesStreaming]);
+
+  if (overlayMode === "screen") {
+    return <ScreenOverlay />;
+  }
 
   const handleNotesScroll = () => {
     const el = notesRef.current;

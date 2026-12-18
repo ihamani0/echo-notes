@@ -4,7 +4,7 @@
 use crate::commands;
 use crate::events;
 use crate::pipeline;
-use crate::state::{AppState, SessionPhase};
+use crate::state::{AppState, OverlayMode, SessionPhase};
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
@@ -15,6 +15,9 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .text("toggle-recording", "Start / Stop Recording")
         .text("toggle-overlay", "Show / Hide Overlay")
         .text("toggle-interactive", "Allow Overlay Mouse Input")
+        .separator()
+        .text("screen-assist", "Screen Assist")
+        .text("screen-capture", "Capture & Solve")
         .separator()
         .text("quit", "Quit Echo Notes")
         .build()?;
@@ -31,6 +34,24 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 let state = app.state::<AppState>();
                 let next = !state.is_interactive();
                 pipeline::apply_overlay_interactive(app, next);
+            }
+            "screen-assist" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = commands::screen_toggle_impl(&app).await {
+                        tracing::warn!("Screen Assist toggle failed: {err}");
+                        events::emit_error(&app, &err);
+                    }
+                });
+            }
+            "screen-capture" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = commands::screen_solve_impl(&app).await {
+                        tracing::warn!("Capture & Solve failed: {err}");
+                        events::emit_error(&app, &err);
+                    }
+                });
             }
             "quit" => {
                 let app = app.clone();
@@ -75,11 +96,16 @@ fn toggle_overlay(app: &AppHandle) {
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
+    let cfg = app.state::<AppState>().config_snapshot();
+    if app.state::<AppState>().overlay_mode() == OverlayMode::Screen {
+        // Screen Assist owns the full-display overlay; keep it on screen.
+        pipeline::show_overlay(app, &cfg);
+        return;
+    }
     let visible = overlay.is_visible().unwrap_or(false);
     if visible {
         let _ = overlay.hide();
     } else {
-        let cfg = app.state::<AppState>().config_snapshot();
         pipeline::show_overlay(app, &cfg);
     }
 }

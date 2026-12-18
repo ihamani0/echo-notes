@@ -7,6 +7,10 @@ import { Button, Kbd, cx } from "./ui";
 interface ShortcutRecorderProps {
   value: string;
   onChange: (value: string) => void;
+  /** Shortcut restored by the reset button. Defaults to the recording shortcut. */
+  defaultValue?: string;
+  /** Accessible name for this shortcut field, e.g. "global shortcut". */
+  label?: string;
 }
 
 const MODIFIER_CODES = new Set([
@@ -56,7 +60,12 @@ function Keycaps({ parts }: { parts: string[] }) {
   );
 }
 
-export function ShortcutRecorder({ value, onChange }: ShortcutRecorderProps) {
+export function ShortcutRecorder({
+  value,
+  onChange,
+  defaultValue = DEFAULT_SHORTCUT,
+  label,
+}: ShortcutRecorderProps) {
   const [recording, setRecording] = useState(false);
   const [pending, setPending] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -154,7 +163,11 @@ export function ShortcutRecorder({ value, onChange }: ShortcutRecorderProps) {
         <button
           type="button"
           aria-label={
-            recording ? "Recording shortcut. Press Esc to cancel." : "Change global shortcut"
+            recording
+              ? label
+                ? `Recording ${label}. Press Esc to cancel.`
+                : "Recording shortcut. Press Esc to cancel."
+              : `Change ${label ?? "global shortcut"}`
           }
           aria-pressed={recording}
           onClick={() => {
@@ -196,16 +209,16 @@ export function ShortcutRecorder({ value, onChange }: ShortcutRecorderProps) {
             {recording ? (pending.length > 0 ? "Now press a key" : "Esc to cancel") : "Click to change"}
           </span>
         </button>
-        {!recording && value !== DEFAULT_SHORTCUT ? (
+        {!recording && value !== defaultValue ? (
           <Button
             variant="secondary"
             size="lg"
             className="px-3"
-            title={`Reset to the default shortcut (${prettyShortcut(DEFAULT_SHORTCUT)})`}
-            aria-label="Reset to default shortcut"
+            title={`Reset to the default shortcut (${prettyShortcut(defaultValue)})`}
+            aria-label={label ? `Reset ${label} to default` : "Reset to default shortcut"}
             onClick={() => {
               setError(null);
-              onChange(DEFAULT_SHORTCUT);
+              onChange(defaultValue);
             }}
           >
             <Icon name="reset" className="h-4 w-4" />

@@ -1,10 +1,10 @@
 //! OpenAI notes generation with server-sent-event streaming.
 
 use crate::config::AppConfig;
+use crate::error::AppError;
 use crate::events;
 use crate::session::{self, TranscriptLine};
 use crate::state::AppState;
-use futures_util::StreamExt;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,7 +13,163 @@ use tauri::{AppHandle, Manager};
 const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
 const MAX_TRANSCRIPT_CHARS: usize = 120_000;
 const CONNECT_TIMEOUT_SECS: u64 = 60;
-const CHUNK_TIMEOUT_SECS: u64 = 120;
+pub(crate) const CHUNK_TIMEOUT_SECS: u64 = 120;
+
+/// An in-progress OpenAI chat completion stream (server-sent events).
+pub struct ChatStream {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+    done: bool,
+}
+
+/// Send a streaming chat completion request and validate the HTTP response.
+/// Error strings are shared across notes generation and Visual Q&A.
+pub async fn open_chat_stream(
+    client: &reqwest::Client,
+    api_key: &str,
+    body: &serde_json::Value,
+) -> Result<ChatStream, AppError> {
+    let request = client
+        .post(OPENAI_URL)
+        .bearer_auth(api_key.trim())
+        .header("Content-Type", "application/json")
+        .json(body)
+        .send();
+
+    let response = match tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), request).await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            return Err(AppError::message(format!("Could not reach OpenAI: {err}")));
+        }
+        Err(_) => {
+            return Err(AppError::message(
+                "OpenAI did not respond in time. Check your connection and try again.",
+            ));
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let text = tokio::time::timeout(Duration::from_secs(20), response.text())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let snippet: String = text.chars().take(300).collect();
+        let hint = if status.as_u16() == 401 {
+            " Check your OpenAI API key in Settings."
+        } else if status.as_u16() == 429 {
+            " OpenAI rate limit or quota reached; try again shortly."
+        } else {
+            ""
+        };
+        let message = format!("OpenAI request failed ({status}).{hint} {snippet}");
+        return Err(AppError::message(message.trim().to_string()));
+    }
+
+    Ok(ChatStream {
+        response,
+        buffer: Vec::new(),
+        done: false,
+    })
+}
+
+impl ChatStream {
+    fn drain_lines(&mut self, generic_error: &str) -> Result<String, AppError> {
+        let mut collected = String::new();
+        while let Some(position) = self.buffer.iter().position(|&byte| byte == b'\n') {
+            let mut line_bytes: Vec<u8> = self.buffer.drain(..=position).collect();
+            line_bytes.pop(); // trailing '\n'
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                self.done = true;
+                break;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            if let Some(error) = value.get("error") {
+                let message = error
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or(generic_error);
+                return Err(AppError::message(message.to_string()));
+            }
+            if let Some(content) = value
+                .pointer("/choices/0/delta/content")
+                .and_then(|v| v.as_str())
+            {
+                if !content.is_empty() {
+                    collected.push_str(content);
+                }
+            }
+        }
+        Ok(collected)
+    }
+
+    /// Read until the next text delta (or end of stream).
+    /// `timeout_message` and `generic_error` tailor errors to the caller's feature.
+    pub async fn next_text(
+        &mut self,
+        timeout_secs: u64,
+        timeout_message: &str,
+        generic_error: &str,
+    ) -> Result<Option<String>, AppError> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            let collected = self.drain_lines(generic_error)?;
+            if !collected.is_empty() {
+                return Ok(Some(collected));
+            }
+            if self.done {
+                return Ok(None);
+            }
+
+            let next_chunk =
+                tokio::time::timeout(Duration::from_secs(timeout_secs), self.response.chunk()).await;
+            match next_chunk {
+                Ok(Ok(Some(chunk))) => {
+                    // Accumulate raw bytes and only decode complete lines, so multi-byte
+                    // UTF-8 characters split across network chunks are never corrupted.
+                    self.buffer.extend_from_slice(&chunk);
+                }
+                Ok(Ok(None)) => {
+                    self.done = true;
+                    if !self.buffer.is_empty() {
+                        self.buffer.push(b'\n');
+                    }
+                    let collected = self.drain_lines(generic_error)?;
+                    return Ok(if collected.is_empty() {
+                        None
+                    } else {
+                        Some(collected)
+                    });
+                }
+                Ok(Err(err)) => {
+                    return Err(AppError::message(format!(
+                        "OpenAI stream was interrupted: {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(AppError::message(timeout_message.to_string()));
+                }
+            }
+        }
+    }
+}
 
 /// Reset the notes panel, announce `notes:started`, and spawn a generation task.
 /// Callers validate prerequisites (non-empty transcript and API key) first.
@@ -126,138 +282,38 @@ async fn generate_notes(
         ]
     });
 
-    let request = client
-        .post(OPENAI_URL)
-        .bearer_auth(config.openai_api_key.trim())
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send();
-
-    let response = match tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), request).await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => {
-            fail(
-                &app,
-                &target_session,
-                generation,
-                &format!("Could not reach OpenAI: {err}"),
-            )
-            .await;
-            return;
-        }
-        Err(_) => {
-            fail(
-                &app,
-                &target_session,
-                generation,
-                "OpenAI did not respond in time. Check your connection and try again.",
-            )
-            .await;
+    let mut stream = match open_chat_stream(&client, &config.openai_api_key, &body).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            fail(&app, &target_session, generation, &err.to_string()).await;
             return;
         }
     };
 
-    let status = response.status();
-    if !status.is_success() {
-        let text = tokio::time::timeout(Duration::from_secs(20), response.text())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let snippet: String = text.chars().take(300).collect();
-        let hint = if status.as_u16() == 401 {
-            " Check your OpenAI API key in Settings."
-        } else if status.as_u16() == 429 {
-            " OpenAI rate limit or quota reached; try again shortly."
-        } else {
-            ""
-        };
-        let message = format!("OpenAI request failed ({status}).{hint} {snippet}");
-        fail(&app, &target_session, generation, message.trim()).await;
-        return;
-    }
-
-    let mut stream = response.bytes_stream();
-    // Accumulate raw bytes and only decode complete lines, so multi-byte UTF-8 characters
-    // split across network chunks are never corrupted.
-    let mut buffer: Vec<u8> = Vec::new();
     let mut notes = String::new();
-    let mut done = false;
-
-    while !done {
-        let next_chunk =
-            tokio::time::timeout(Duration::from_secs(CHUNK_TIMEOUT_SECS), stream.next()).await;
-        let chunk = match next_chunk {
-            Ok(Some(Ok(bytes))) => bytes,
-            Ok(Some(Err(err))) => {
-                fail(
-                    &app,
-                    &target_session,
-                    generation,
-                    &format!("OpenAI stream was interrupted: {err}"),
-                )
-                .await;
-                return;
+    loop {
+        let next = stream
+            .next_text(
+                CHUNK_TIMEOUT_SECS,
+                "OpenAI stopped responding while writing notes.",
+                "OpenAI returned an error while generating notes.",
+            )
+            .await;
+        match next {
+            Ok(Some(content)) => {
+                notes.push_str(&content);
+                if is_current(&app, &target_session, generation) {
+                    if let Ok(mut guard) = state.notes.write() {
+                        *guard = notes.clone();
+                    }
+                    state.sync_session();
+                    events::emit_notes_chunk(&app, &content);
+                }
             }
             Ok(None) => break,
-            Err(_) => {
-                fail(
-                    &app,
-                    &target_session,
-                    generation,
-                    "OpenAI stopped responding while writing notes.",
-                )
-                .await;
+            Err(err) => {
+                fail(&app, &target_session, generation, &err.to_string()).await;
                 return;
-            }
-        };
-
-        buffer.extend_from_slice(&chunk);
-
-        while let Some(position) = buffer.iter().position(|&byte| byte == b'\n') {
-            let mut line_bytes: Vec<u8> = buffer.drain(..=position).collect();
-            line_bytes.pop(); // trailing '\n'
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() {
-                continue;
-            }
-            if data == "[DONE]" {
-                done = true;
-                break;
-            }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-                continue;
-            };
-            if let Some(error) = value.get("error") {
-                let message = error
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("OpenAI returned an error while generating notes.");
-                fail(&app, &target_session, generation, message).await;
-                return;
-            }
-            if let Some(content) = value
-                .pointer("/choices/0/delta/content")
-                .and_then(|v| v.as_str())
-            {
-                if !content.is_empty() {
-                    notes.push_str(content);
-                    if is_current(&app, &target_session, generation) {
-                        if let Ok(mut guard) = state.notes.write() {
-                            *guard = notes.clone();
-                        }
-                        state.sync_session();
-                        events::emit_notes_chunk(&app, content);
-                    }
-                }
             }
         }
     }

@@ -4,16 +4,20 @@ import * as api from "../api";
 import { errorMessage } from "../lib/tauri";
 import { useAppStore } from "../store";
 import type {
+  AppConfig,
   ErrorPayload,
   FinalTranscriptPayload,
   InteractivePayload,
   LevelPayload,
   NotesCompletePayload,
+  OcrResultPayload,
+  OverlayModePayload,
+  QaCompletePayload,
+  QaStartedPayload,
   SessionStartedPayload,
   SessionStoppedPayload,
   SessionStatus,
   TextPayload,
-  AppConfig,
 } from "../types";
 
 /**
@@ -65,26 +69,52 @@ export function useAppEvents(): void {
             store().applyInteractive(payload.interactive),
           ),
           register<ErrorPayload>("error", (payload) => store().pushToast("error", payload.message)),
+          register<OverlayModePayload>("overlay:mode", (payload) =>
+            store().applyOverlayMode(payload.mode),
+          ),
+          register<OcrResultPayload>("ocr:result", (payload) => store().applyOcrResult(payload)),
+          register<QaStartedPayload>("qa:started", (payload) =>
+            store().applyQaStarted(payload.pageCount, payload.coding),
+          ),
+          register<TextPayload>("qa:chunk", (payload) => store().applyQaChunk(payload.text)),
+          register<QaCompletePayload>("qa:complete", (payload) => {
+            store().applyQaComplete(payload);
+            if (payload.error) store().pushToast("error", payload.error);
+          }),
         ]);
 
         if (disposed) return;
         try {
-          const [config, status, snapshot, interactive] = await Promise.all([
-            api.getConfig(),
-            api.getStatus(),
-            api.getCurrentSession(),
-            api.getOverlayInteractive(),
-          ]);
-          if (!disposed) store().hydrate({ config, status, snapshot, interactive });
+          const [config, status, snapshot, interactive, overlayMode, screen, ocrText] =
+            await Promise.all([
+              api.getConfig(),
+              api.getStatus(),
+              api.getCurrentSession(),
+              api.getOverlayInteractive(),
+              api.getOverlayMode(),
+              api.getScreenState(),
+              api.getOcrText(),
+            ]);
+          if (!disposed) {
+            store().hydrate({
+              config,
+              status,
+              snapshot,
+              interactive,
+              overlayMode,
+              screen,
+              ocrText,
+            });
+          }
         } catch (err) {
           if (!disposed) {
-            store().finishHydration();
+            store().finishHydration(errorMessage(err));
             store().pushToast("error", errorMessage(err));
           }
         }
       } catch (err) {
         if (!disposed) {
-          store().finishHydration();
+          store().finishHydration(errorMessage(err));
           store().pushToast("error", errorMessage(err));
         }
       }

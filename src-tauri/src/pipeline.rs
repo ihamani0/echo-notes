@@ -6,7 +6,7 @@ use crate::config::AppConfig;
 use crate::events;
 use crate::llm;
 use crate::session::{self, SessionEnd, SessionRecorder, TranscriptLine};
-use crate::state::{AppState, SessionPhase, SessionSnapshot};
+use crate::state::{AppState, OverlayMode, SessionPhase, SessionSnapshot};
 use crate::stt::{self, DeepgramSocket};
 use crate::vad::{SileroVad, VadGate};
 use crate::win32;
@@ -105,7 +105,16 @@ pub fn show_overlay(app: &AppHandle, cfg: &AppConfig) {
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
-    let interactive = app.state::<AppState>().is_interactive();
+    let state = app.state::<AppState>();
+    if state.overlay_mode() == OverlayMode::Screen {
+        // Screen Assist fills the primary display and must keep accepting mouse input.
+        let _ = overlay.set_ignore_cursor_events(false);
+        let _ = overlay.set_always_on_top(true);
+        let _ = win32::apply_capture_protection(&overlay, cfg.capture_protection);
+        let _ = overlay.show();
+        return;
+    }
+    let interactive = state.is_interactive();
     let _ = overlay.set_ignore_cursor_events(!interactive);
     let _ = overlay.set_always_on_top(true);
     let _ = win32::apply_capture_protection(&overlay, cfg.capture_protection);
@@ -113,10 +122,17 @@ pub fn show_overlay(app: &AppHandle, cfg: &AppConfig) {
 }
 
 /// Switch the overlay between click-through and mouse-interactive, then notify the UI.
+/// While Screen Assist is open the full-display overlay stays interactive and the
+/// choice is remembered for the notes overlay when Screen Assist exits.
 pub fn apply_overlay_interactive(app: &AppHandle, interactive: bool) {
     let state = app.state::<AppState>();
     state.set_interactive_flag(interactive);
-    if let Some(overlay) = app.get_webview_window("overlay") {
+    if state.overlay_mode() == OverlayMode::Screen {
+        state.update_saved_overlay_interactive(interactive);
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.set_ignore_cursor_events(false);
+        }
+    } else if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(!interactive);
     }
     events::emit_overlay_interactive(app, interactive);
@@ -221,8 +237,10 @@ async fn start_recording(app: &AppHandle) -> Result<Active, String> {
         .await;
         if let Err(err) = &outcome {
             let state = task_app.state::<AppState>();
-            if let Some(overlay) = task_app.get_webview_window("overlay") {
-                let _ = overlay.hide();
+            if state.overlay_mode() != OverlayMode::Screen {
+                if let Some(overlay) = task_app.get_webview_window("overlay") {
+                    let _ = overlay.hide();
+                }
             }
             if let Ok(mut partial) = state.partial.write() {
                 partial.clear();
@@ -264,8 +282,10 @@ async fn stop_recording(app: &AppHandle, active: Active) -> Result<(), String> {
         Err(_) => Err("Timed out while finishing the recording.".to_string()),
     };
 
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
+    if state.overlay_mode() != OverlayMode::Screen {
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.hide();
+        }
     }
 
     match outcome {
