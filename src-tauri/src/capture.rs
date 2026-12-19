@@ -1,24 +1,26 @@
-//! Primary display capture and PNG encoding for Screen Assist.
+//! Primary display capture and JPEG encoding for the Screen Assist Vision pipeline.
 
 use crate::error::AppError;
 use base64::Engine as _;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, ImageEncoder};
 
-/// Max edge length for the image sent to OpenAI. The full-resolution frame is
-/// kept locally for the overlay so word highlights line up with the pixels.
+/// Max edge length for the image sent to OpenAI.
 pub const VISION_MAX_EDGE: u32 = 1600;
+
+/// Default JPEG quality for vision images (target ≤ 250KB for 1080p).
+pub const DEFAULT_JPEG_QUALITY: u8 = 70;
 
 /// A raw BGRA8 frame captured from the primary display (top-down rows).
 #[derive(Debug, Clone)]
-pub struct CapturedFrame {
+pub struct ScreenCapture {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
 }
 
-impl CapturedFrame {
-    fn to_rgba(&self) -> Result<Vec<u8>, AppError> {
+impl ScreenCapture {
+    fn to_rgb(&self) -> Result<Vec<u8>, AppError> {
         let expected = self
             .width
             .checked_mul(self.height)
@@ -30,29 +32,30 @@ impl CapturedFrame {
                 "The captured display data has an unexpected size.",
             ));
         }
-        let mut rgba = Vec::with_capacity(expected);
+        let mut rgb = Vec::with_capacity(self.width as usize * self.height as usize * 3);
         for pixel in self.bgra.chunks_exact(4) {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
         }
-        Ok(rgba)
+        Ok(rgb)
     }
 
-    /// Encode the full-resolution frame as a PNG.
-    pub fn png(&self) -> Result<Vec<u8>, AppError> {
-        let rgba = self.to_rgba()?;
-        encode_rgba_png(&rgba, self.width, self.height)
+    /// Encode the full-resolution frame as JPEG with the given quality (1-100).
+    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, AppError> {
+        let rgb = self.to_rgb()?;
+        encode_rgb_jpeg(&rgb, self.width, self.height, quality)
     }
 
-    /// Encode a downscaled PNG for the vision model (capped at `max_edge`).
-    pub fn vision_png(&self, max_edge: u32) -> Result<Vec<u8>, AppError> {
-        let rgba = self.to_rgba()?;
+    /// Encode a downscaled JPEG for the vision model (capped at `max_edge`).
+    pub fn vision_jpeg(&self, max_edge: u32, quality: u8) -> Result<Vec<u8>, AppError> {
+        let rgb = self.to_rgb()?;
         let largest = self.width.max(self.height);
         if max_edge == 0 || largest <= max_edge {
-            return encode_rgba_png(&rgba, self.width, self.height);
+            return encode_rgb_jpeg(&rgb, self.width, self.height, quality);
         }
-        let image = RgbaImage::from_raw(self.width, self.height, rgba).ok_or_else(|| {
-            AppError::message("The captured display data could not be loaded for scaling.")
-        })?;
+        let image = image::RgbImage::from_raw(self.width, self.height, rgb)
+            .ok_or_else(|| {
+                AppError::message("The captured display data could not be loaded for scaling.")
+            })?;
         let scale = max_edge as f64 / largest as f64;
         let width = ((self.width as f64 * scale).round() as u32).max(1);
         let height = ((self.height as f64 * scale).round() as u32).max(1);
@@ -62,32 +65,100 @@ impl CapturedFrame {
             height,
             image::imageops::FilterType::Triangle,
         );
-        encode_rgba_png(resized.as_raw(), width, height)
+        encode_rgb_jpeg(resized.as_raw(), width, height, quality)
     }
 }
 
-fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, AppError> {
+fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, AppError> {
     let mut bytes = Vec::new();
-    let encoder = PngEncoder::new_with_quality(
-        &mut bytes,
-        CompressionType::Fast,
-        FilterType::Adaptive,
-    );
+    let encoder = JpegEncoder::new_with_quality(&mut bytes, quality);
     encoder
-        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|err| AppError::message(format!("Could not encode the capture as JPEG: {err}")))?;
+    Ok(bytes)
+}
+
+/// Encode a captured frame as a JPEG data URL for the overlay.
+pub fn encode_jpeg_data_url(cap: &ScreenCapture, quality: u8) -> Result<String, AppError> {
+    let jpeg = cap.jpeg(quality)?;
+    Ok(jpeg_data_url(&jpeg))
+}
+
+/// Wrap encoded JPEG bytes as a data URL for the overlay.
+pub fn jpeg_data_url(jpeg: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    format!("data:image/jpeg;base64,{encoded}")
+}
+
+/// Encode a captured frame as PNG for the overlay backdrop.
+pub fn encode_png(cap: &ScreenCapture) -> Result<Vec<u8>, AppError> {
+    let rgb = cap.to_rgb()?;
+    let mut bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    encoder
+        .write_image(&rgb, cap.width, cap.height, ExtendedColorType::Rgb8)
         .map_err(|err| AppError::message(format!("Could not encode the capture as PNG: {err}")))?;
     Ok(bytes)
 }
 
-/// Encode a captured frame as a full-resolution PNG.
-pub fn encode_png(cap: &CapturedFrame) -> Result<Vec<u8>, AppError> {
-    cap.png()
-}
-
-/// Encode PNG bytes as a `data:image/png;base64,...` URL.
+/// Encode a captured frame as a PNG data URL for the overlay.
+#[allow(dead_code)]
 pub fn png_data_url(png: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
     format!("data:image/png;base64,{encoded}")
+}
+
+/// Compute a 64-bit difference hash (dhash) of the capture.
+/// Downscale to 9x8 grayscale, compare adjacent pixels horizontally.
+pub fn dhash(cap: &ScreenCapture) -> u64 {
+    const TARGET_W: u32 = 9;
+    const TARGET_H: u32 = 8;
+
+    let w = cap.width as usize;
+    let h = cap.height as usize;
+    let mut gray = [[0u8; TARGET_W as usize]; TARGET_H as usize];
+
+    for y in 0..TARGET_H as usize {
+        let src_y_start = (y * h) / TARGET_H as usize;
+        let src_y_end = ((y + 1) * h) / TARGET_H as usize;
+        for x in 0..TARGET_W as usize {
+            let src_x_start = (x * w) / TARGET_W as usize;
+            let src_x_end = ((x + 1) * w) / TARGET_W as usize;
+
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in src_y_start..src_y_end {
+                let row_offset = sy * w * 4;
+                for sx in src_x_start..src_x_end {
+                    let idx = row_offset + sx * 4;
+                    if idx + 2 < cap.bgra.len() {
+                        let b = cap.bgra[idx] as u32;
+                        let g = cap.bgra[idx + 1] as u32;
+                        let r = cap.bgra[idx + 2] as u32;
+                        sum += (r * 299 + g * 587 + b * 114) / 1000;
+                        count += 1;
+                    }
+                }
+            }
+            gray[y][x] = if count > 0 { (sum / count) as u8 } else { 0 };
+        }
+    }
+
+    let mut hash = 0u64;
+    for y in 0..TARGET_H as usize {
+        for x in 0..(TARGET_W as usize - 1) {
+            hash <<= 1;
+            if gray[y][x] > gray[y][x + 1] {
+                hash |= 1;
+            }
+        }
+    }
+    hash
+}
+
+/// Hamming distance between two 64-bit dhashes.
+pub fn hamming(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
 }
 
 /// Set process DPI awareness before any window is created so captured pixels,
@@ -98,17 +169,14 @@ pub fn init_dpi_awareness() {
         use windows::Win32::UI::HiDpi::{
             SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         };
-        // Ignoring a failure here keeps startup resilient when awareness was
-        // already configured by the manifest or host environment.
         let _ = unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         };
     }
 }
 
-/// Capture the primary display into a top-down BGRA8 buffer with opaque alpha.
 #[cfg(windows)]
-pub fn capture_primary() -> Result<CapturedFrame, AppError> {
+pub fn capture_primary() -> Result<ScreenCapture, AppError> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
@@ -116,9 +184,7 @@ pub fn capture_primary() -> Result<CapturedFrame, AppError> {
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
     struct ScreenDc(HDC);
     impl Drop for ScreenDc {
@@ -222,7 +288,6 @@ pub fn capture_primary() -> Result<CapturedFrame, AppError> {
                     "Could not read the captured screen pixels.",
                 ));
             }
-            // Captured desktop pixels are opaque; normalize the unused alpha byte.
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel[3] = 255;
             }
@@ -231,7 +296,7 @@ pub fn capture_primary() -> Result<CapturedFrame, AppError> {
 
         let _ = SelectObject(memory_dc.0, previous);
 
-        result.map(|bgra| CapturedFrame {
+        result.map(|bgra| ScreenCapture {
             width: width as u32,
             height: height as u32,
             bgra,
@@ -240,7 +305,7 @@ pub fn capture_primary() -> Result<CapturedFrame, AppError> {
 }
 
 #[cfg(not(windows))]
-pub fn capture_primary() -> Result<CapturedFrame, AppError> {
+pub fn capture_primary() -> Result<ScreenCapture, AppError> {
     Err(AppError::Unsupported)
 }
 
@@ -248,45 +313,76 @@ pub fn capture_primary() -> Result<CapturedFrame, AppError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn encode_png_produces_valid_bgra_to_rgba_png() {
-        // 2x2 BGRA: top-left blue, top-right green, bottom-left red, bottom-right white.
-        let cap = CapturedFrame {
-            width: 2,
-            height: 2,
-            bgra: vec![
-                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-            ],
-        };
-        let png = encode_png(&cap).expect("encode png");
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-        let decoded = image::load_from_memory(&png).expect("decode png").to_rgba8();
-        assert_eq!(decoded.dimensions(), (2, 2));
-        assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 255, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
-        assert_eq!(decoded.get_pixel(0, 1).0, [255, 0, 0, 255]);
-        assert_eq!(decoded.get_pixel(1, 1).0, [255, 255, 255, 255]);
+    fn sample(width: u32, height: u32) -> ScreenCapture {
+        // Left half dark blue, right half bright red in BGRA order.
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                if x < width / 2 {
+                    bgra[idx] = 60;
+                    bgra[idx + 1] = 30;
+                    bgra[idx + 2] = 10;
+                } else {
+                    bgra[idx] = 20;
+                    bgra[idx + 1] = 40;
+                    bgra[idx + 2] = 220;
+                }
+                bgra[idx + 3] = 255;
+            }
+        }
+        ScreenCapture {
+            width,
+            height,
+            bgra,
+        }
     }
 
     #[test]
-    fn vision_png_downscales_to_max_edge() {
-        let cap = CapturedFrame {
-            width: 4,
-            height: 2,
-            bgra: vec![10, 20, 30, 255].repeat(8),
-        };
-        let png = cap.vision_png(2).expect("scaled png");
-        let decoded = image::load_from_memory(&png).expect("decode png").to_rgba8();
-        assert_eq!(decoded.dimensions(), (2, 1));
+    fn jpeg_encoding_produces_a_jpeg_and_data_url() {
+        let frame = sample(64, 48);
+        let jpeg = frame.jpeg(70).expect("jpeg");
+        assert!(jpeg.len() > 2);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let url = encode_jpeg_data_url(&frame, 70).expect("data url");
+        assert!(url.starts_with("data:image/jpeg;base64,"));
     }
 
     #[test]
-    fn rgba_conversion_rejects_wrong_buffer_size() {
-        let cap = CapturedFrame {
-            width: 2,
-            height: 2,
-            bgra: vec![0; 4],
-        };
-        assert!(cap.to_rgba().is_err());
+    fn vision_jpeg_caps_the_long_edge() {
+        let frame = sample(3200, 1800);
+        let jpeg = frame.vision_jpeg(VISION_MAX_EDGE, 70).expect("vision jpeg");
+        let decoded = image::load_from_memory(&jpeg).expect("decode");
+        assert_eq!(decoded.width().max(decoded.height()), VISION_MAX_EDGE);
+    }
+
+    #[test]
+    fn dhash_identical_frames_have_zero_distance() {
+        let a = sample(160, 90);
+        let b = sample(160, 90);
+        assert_eq!(hamming(dhash(&a), dhash(&b)), 0);
+    }
+
+    #[test]
+    fn dhash_detects_a_different_layout() {
+        let a = sample(160, 90);
+        let mut other = sample(160, 90);
+        // Invert the frame by swapping halves: dark and bright sides trade places.
+        for y in 0..other.height {
+            for x in 0..other.width {
+                let idx = ((y * other.width + x) * 4) as usize;
+                let r = other.bgra[idx + 2];
+                other.bgra[idx + 2] = 255 - r;
+            }
+        }
+        assert!(hamming(dhash(&a), dhash(&other)) > 0);
+    }
+
+    #[test]
+    fn png_encoding_starts_with_png_signature() {
+        let frame = sample(32, 32);
+        let png = encode_png(&frame).expect("png");
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert!(png_data_url(&png).starts_with("data:image/png;base64,"));
     }
 }

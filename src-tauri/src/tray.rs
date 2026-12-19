@@ -18,6 +18,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .separator()
         .text("screen-assist", "Screen Assist")
         .text("screen-capture", "Capture & Solve")
+        .text("screen-frame", "Capture Frame")
+        .text("screen-loop", "Toggle Screen Loop")
         .separator()
         .text("quit", "Quit Echo Notes")
         .build()?;
@@ -47,8 +49,26 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "screen-capture" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(err) = commands::screen_solve_impl(&app).await {
+                    if let Err(err) = commands::capture_and_solve_impl(&app).await {
                         tracing::warn!("Capture & Solve failed: {err}");
+                        events::emit_error(&app, &err);
+                    }
+                });
+            }
+            "screen-frame" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = commands::capture_frame_impl(&app).await {
+                        tracing::warn!("Capture Frame failed: {err}");
+                        events::emit_error(&app, &err);
+                    }
+                });
+            }
+            "screen-loop" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = commands::screen_loop_toggle_impl(&app).await {
+                        tracing::warn!("Screen loop toggle failed: {err}");
                         events::emit_error(&app, &err);
                     }
                 });

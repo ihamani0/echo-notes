@@ -6,14 +6,13 @@ mod error;
 mod events;
 mod hotkey;
 mod llm;
-mod ocr;
 mod pipeline;
-mod qa;
 mod session;
 mod state;
 mod stt;
 mod tray;
 mod vad;
+mod vision;
 mod win32;
 
 use state::AppState;
@@ -22,8 +21,7 @@ use std::time::Duration;
 use tauri::Manager;
 
 /// Headless Screen Assist check used by CI and `--selftest --screen`:
-/// capture the primary display, run Windows OCR, and print only frame
-/// dimensions plus the recognized character count (never captured text).
+/// capture the primary display, encode as JPEG, compute dhash, and print dimensions.
 pub fn run_screen_selftest() -> i32 {
     capture::init_dpi_awareness();
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -40,14 +38,17 @@ pub fn run_screen_selftest() -> i32 {
         let frame = capture::capture_primary().map_err(|err| err.to_string())?;
         let width = frame.width;
         let height = frame.height;
-        let ocr = ocr::recognize(frame, config::DEFAULT_SCREEN_LANGUAGE)
-            .await
+        let jpeg = frame.jpeg(crate::capture::DEFAULT_JPEG_QUALITY)
             .map_err(|err| err.to_string())?;
-        Ok::<_, String>((width, height, ocr.text.chars().count()))
+        let jpeg_bytes = jpeg.len();
+        let _data_url = capture::encode_jpeg_data_url(&frame, crate::capture::DEFAULT_JPEG_QUALITY)
+            .map_err(|err| err.to_string())?;
+        let hash = capture::dhash(&frame);
+        Ok::<_, String>((width, height, jpeg_bytes, hash))
     });
     match outcome {
-        Ok((width, height, chars)) => {
-            println!("SELFTEST_SCREEN_OK width={width} height={height} ocr_chars={chars}");
+        Ok((width, height, jpeg_bytes, hash)) => {
+            println!("SELFTEST_SCREEN_OK width={width} height={height} jpeg_bytes={jpeg_bytes} hash={hash}");
             0
         }
         Err(err) => {
@@ -92,17 +93,19 @@ pub fn run() {
             commands::take_startup_warning,
             commands::quit_app,
             commands::capture_screen,
-            commands::ocr_and_solve,
-            commands::get_ocr_text,
-            commands::clear_ocr_buffer,
+            commands::capture_and_solve,
+            commands::capture_frame_only,
+            commands::start_screen_loop,
+            commands::stop_screen_loop,
+            commands::toggle_screen_loop,
+            commands::set_click_through,
+            commands::enable_drag_handle,
+            commands::disable_drag_handle,
             commands::set_overlay_mode,
             commands::get_overlay_mode,
             commands::enter_screen_assist,
             commands::exit_screen_assist,
-            commands::screen_solve,
-            commands::screen_add_page,
             commands::screen_reset,
-            commands::set_screen_coding,
             commands::get_screen_state,
         ])
         .setup(|app| {
@@ -123,6 +126,10 @@ pub fn run() {
             if let Ok(mut guard) = state.pipeline_tx.lock() {
                 *guard = Some(tx);
             }
+
+            // The low-level cursor hook keeps the answer card following the
+            // cursor even while the overlay window is click-through.
+            win32::start_cursor_tracker(&handle);
 
             if let Some(overlay) = app.get_webview_window("overlay") {
                 if let Err(err) =

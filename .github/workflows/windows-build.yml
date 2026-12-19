@@ -58,7 +58,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
 
-      - name: Selftest capture + OCR
+      - name: Selftest capture + vision
         run: |
           $ErrorActionPreference = "Stop"
           $exe = Join-Path (Get-Location) "src-tauri\target\release\echonotes.exe"
@@ -71,7 +71,7 @@ jobs:
           $combined = (@($stdout, $stderr) -join "`n").Trim()
           if ($combined) { Write-Host $combined }
           if ($proc.ExitCode -ne 0) { throw "Screen Assist selftest exited with code $($proc.ExitCode)." }
-          if ($combined -notmatch "SELFTEST_SCREEN_OK width=\d+ height=\d+ ocr_chars=\d+") { throw "Screen Assist selftest did not report SELFTEST_SCREEN_OK." }
+          if ($combined -notmatch "SELFTEST_SCREEN_OK width=\d+ height=\d+ jpeg_bytes=\d+ hash=\d+") { throw "Screen Assist selftest did not report SELFTEST_SCREEN_OK." }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Screen Assist selftest: ``$combined``"
 
       - name: Write installer checksum to summary

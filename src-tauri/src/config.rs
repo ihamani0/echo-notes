@@ -6,12 +6,16 @@ use tauri_plugin_store::StoreBuilder;
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_SHORTCUT: &str = "CommandOrControl+Shift+E";
 pub const DEFAULT_SCREEN_CAPTURE_HOTKEY: &str = "CommandOrControl+Shift+Q";
-pub const DEFAULT_SCREEN_APPEND_HOTKEY: &str = "CommandOrControl+Shift+W";
+pub const DEFAULT_SCREEN_FRAME_HOTKEY: &str = "CommandOrControl+Shift+W";
 pub const DEFAULT_SCREEN_MODE_HOTKEY: &str = "CommandOrControl+Shift+1";
-pub const DEFAULT_SCREEN_LANGUAGE: &str = "en-US";
-pub const DEFAULT_SCREEN_FPS: f64 = 1.0;
-pub const DEFAULT_SCREEN_MAX_CHARS: usize = 2000;
-pub const DEFAULT_QA_PROMPT: &str = "You are the visual Q&A assistant in Screen Assist. Read the captured screen image and its OCR text carefully, then answer what the screen is asking or showing. Reply in plain text with no Markdown headings or code fences unless writing code. First line: a short, direct answer headline of at most 14 words. Then a blank line, then a clear explanation with steps or details grounded in the screen. If the screen is missing information, say what is missing instead of guessing.\n\nScreen text:\n{{text}}";
+pub const DEFAULT_SCREEN_LOOP_HOTKEY: &str = "CommandOrControl+Shift+L";
+pub const DEFAULT_VISION_MODEL: &str = "gpt-4o-mini";
+pub const DEFAULT_VISION_DETAIL: &str = "low";
+pub const DEFAULT_CAPTURE_FPS: f64 = 1.0;
+pub const DEFAULT_JPEG_QUALITY: u8 = 70;
+pub const DEFAULT_DEDUPE_THRESHOLD: u32 = 6;
+pub const DEFAULT_VISION_MAX_TOKENS: u32 = 300;
+pub const DEFAULT_VISION_PROMPT: &str = "You are the Screen Assist vision assistant. Read the captured screen image and answer what the screen is asking or showing. Reply in exactly two lines:\nLine 1: the direct answer only — a letter, number, short word, or code identifier. No prefix and no punctuation.\nLine 2: one short sentence of reasoning (maximum 25 words).\nIf the screen contains no question, reply \"N/A\" on line 1 and a one-sentence description on line 2.";
 pub const DEFAULT_NOTES_PROMPT: &str = "You are an expert meeting note-taker. Turn the transcript into concise, well-structured Markdown notes. Start with a one-paragraph summary, then list the key points and decisions, then list action items with owners when they are mentioned. Only use facts present in the transcript; if something is unclear, say so. If there are no action items, write \"None\".";
 
 const STORE_KEY: &str = "config";
@@ -21,36 +25,45 @@ const STORE_KEY: &str = "config";
 pub struct ScreenConfig {
     /// Global shortcut that captures the screen and streams a fresh answer.
     pub capture_hotkey: String,
-    /// Global shortcut that captures the screen and appends a page to the current set.
-    pub append_hotkey: String,
+    /// Global shortcut that captures the screen without asking the vision model.
+    pub frame_hotkey: String,
     /// Global shortcut that switches between the notes overlay and Screen Assist.
     pub mode_hotkey: String,
-    /// Seconds between automatic screen captures while Screen Assist is open.
-    pub auto_refresh_fps: f64,
-    /// Preferred Windows OCR language tag (for example `en-US`).
-    pub ocr_language: String,
-    /// Automatically solve after each periodic capture.
-    pub auto_solve: bool,
-    /// Draw recognized word boxes over the captured frame.
-    pub show_word_highlights: bool,
-    /// Upper bound on the accumulated screen text kept in memory.
-    pub ocr_buffer_max_chars: usize,
-    /// System prompt for Visual Q&A. `{{text}}` is replaced with screen text.
-    pub qa_prompt: String,
+    /// Global shortcut that toggles the periodic capture-and-solve loop.
+    pub loop_hotkey: String,
+    /// Captures per second used by the automatic screen loop (0.5 - 4.0).
+    pub capture_fps: f64,
+    /// OpenAI multimodal model used for Screen Assist answers.
+    pub vision_model: String,
+    /// OpenAI image detail hint: `low`, `high`, or `auto`.
+    pub vision_detail: String,
+    /// JPEG quality used for the image sent to OpenAI, 30-90.
+    pub jpeg_quality: u8,
+    /// Maximum 64-bit dhash distance that still counts as an unchanged frame.
+    pub dedupe_threshold: u32,
+    /// Upper bound on answer tokens returned by the vision model.
+    pub max_tokens: u32,
+    /// System prompt sent with every vision request.
+    pub vision_prompt: String,
+    /// Show the drag handle on the answer card.
+    pub show_drag_handle: bool,
 }
 
 impl Default for ScreenConfig {
     fn default() -> Self {
         Self {
             capture_hotkey: DEFAULT_SCREEN_CAPTURE_HOTKEY.to_string(),
-            append_hotkey: DEFAULT_SCREEN_APPEND_HOTKEY.to_string(),
+            frame_hotkey: DEFAULT_SCREEN_FRAME_HOTKEY.to_string(),
             mode_hotkey: DEFAULT_SCREEN_MODE_HOTKEY.to_string(),
-            auto_refresh_fps: DEFAULT_SCREEN_FPS,
-            ocr_language: DEFAULT_SCREEN_LANGUAGE.to_string(),
-            auto_solve: false,
-            show_word_highlights: true,
-            ocr_buffer_max_chars: DEFAULT_SCREEN_MAX_CHARS,
-            qa_prompt: DEFAULT_QA_PROMPT.to_string(),
+            loop_hotkey: DEFAULT_SCREEN_LOOP_HOTKEY.to_string(),
+            capture_fps: DEFAULT_CAPTURE_FPS,
+            vision_model: DEFAULT_VISION_MODEL.to_string(),
+            vision_detail: DEFAULT_VISION_DETAIL.to_string(),
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            dedupe_threshold: DEFAULT_DEDUPE_THRESHOLD,
+            max_tokens: DEFAULT_VISION_MAX_TOKENS,
+            vision_prompt: DEFAULT_VISION_PROMPT.to_string(),
+            show_drag_handle: true,
         }
     }
 }
@@ -58,19 +71,26 @@ impl Default for ScreenConfig {
 impl ScreenConfig {
     pub fn normalized(mut self) -> Self {
         self.capture_hotkey = self.capture_hotkey.trim().to_string();
-        self.append_hotkey = self.append_hotkey.trim().to_string();
+        self.frame_hotkey = self.frame_hotkey.trim().to_string();
         self.mode_hotkey = self.mode_hotkey.trim().to_string();
-        self.ocr_language = self.ocr_language.trim().to_string();
-        if self.ocr_language.is_empty() {
-            self.ocr_language = DEFAULT_SCREEN_LANGUAGE.to_string();
+        self.loop_hotkey = self.loop_hotkey.trim().to_string();
+        self.vision_model = self.vision_model.trim().to_string();
+        if self.vision_model.is_empty() {
+            self.vision_model = DEFAULT_VISION_MODEL.to_string();
         }
-        if !self.auto_refresh_fps.is_finite() {
-            self.auto_refresh_fps = DEFAULT_SCREEN_FPS;
+        self.vision_detail = self.vision_detail.trim().to_lowercase();
+        if !matches!(self.vision_detail.as_str(), "low" | "high" | "auto") {
+            self.vision_detail = DEFAULT_VISION_DETAIL.to_string();
         }
-        self.auto_refresh_fps = self.auto_refresh_fps.clamp(0.5, 4.0);
-        self.ocr_buffer_max_chars = self.ocr_buffer_max_chars.clamp(500, 10_000);
-        if self.qa_prompt.trim().is_empty() {
-            self.qa_prompt = DEFAULT_QA_PROMPT.to_string();
+        if !self.capture_fps.is_finite() {
+            self.capture_fps = DEFAULT_CAPTURE_FPS;
+        }
+        self.capture_fps = self.capture_fps.clamp(0.5, 4.0);
+        self.jpeg_quality = self.jpeg_quality.clamp(30, 90);
+        self.dedupe_threshold = self.dedupe_threshold.min(32);
+        self.max_tokens = self.max_tokens.clamp(50, 1000);
+        if self.vision_prompt.trim().is_empty() {
+            self.vision_prompt = DEFAULT_VISION_PROMPT.to_string();
         }
         self
     }
@@ -81,9 +101,9 @@ impl ScreenConfig {
 pub struct AppConfig {
     /// Deepgram API key used for live streaming transcription.
     pub deepgram_api_key: String,
-    /// OpenAI API key used for generating notes after a recording.
+    /// OpenAI API key used for notes generation and Screen Assist answers.
     pub openai_api_key: String,
-    /// OpenAI chat model used for notes and Screen Assist answers.
+    /// OpenAI chat model used for notes generation.
     pub openai_model: String,
     /// Global shortcut (Tauri accelerator syntax) that starts/stops recording.
     pub global_shortcut: String,
@@ -146,7 +166,7 @@ impl AppConfig {
     }
 }
 
-/// Root data directory: `~/.echonotes` (or `%USERPROFILE%\\.echonotes`).
+/// Root data directory: `~/.echonotes` (or `%USERPROFILE%\.echonotes`).
 pub fn data_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -266,43 +286,53 @@ mod tests {
     fn screen_config_normalizes_values() {
         let cfg = ScreenConfig {
             capture_hotkey: "  CommandOrControl+Shift+Q  ".into(),
-            append_hotkey: " CommandOrControl+Shift+W ".into(),
+            frame_hotkey: " CommandOrControl+Shift+W ".into(),
             mode_hotkey: " CommandOrControl+Shift+1 ".into(),
-            auto_refresh_fps: 99.0,
-            ocr_language: "   ".into(),
-            auto_solve: true,
-            show_word_highlights: false,
-            ocr_buffer_max_chars: 20,
-            qa_prompt: "   ".into(),
+            loop_hotkey: " CommandOrControl+Shift+L ".into(),
+            capture_fps: 99.0,
+            vision_model: "   ".into(),
+            vision_detail: " Ultra ".into(),
+            jpeg_quality: 5,
+            dedupe_threshold: 999,
+            max_tokens: 5,
+            vision_prompt: "   ".into(),
+            show_drag_handle: false,
         }
         .normalized();
         assert_eq!(cfg.capture_hotkey, "CommandOrControl+Shift+Q");
-        assert_eq!(cfg.append_hotkey, "CommandOrControl+Shift+W");
+        assert_eq!(cfg.frame_hotkey, "CommandOrControl+Shift+W");
         assert_eq!(cfg.mode_hotkey, "CommandOrControl+Shift+1");
-        assert_eq!(cfg.auto_refresh_fps, 4.0);
-        assert_eq!(cfg.ocr_language, "en-US");
-        assert_eq!(cfg.ocr_buffer_max_chars, 500);
-        assert_eq!(cfg.qa_prompt, DEFAULT_QA_PROMPT);
+        assert_eq!(cfg.loop_hotkey, "CommandOrControl+Shift+L");
+        assert_eq!(cfg.capture_fps, 4.0);
+        assert_eq!(cfg.vision_model, DEFAULT_VISION_MODEL);
+        assert_eq!(cfg.vision_detail, DEFAULT_VISION_DETAIL);
+        assert_eq!(cfg.jpeg_quality, 30);
+        assert_eq!(cfg.dedupe_threshold, 32);
+        assert_eq!(cfg.max_tokens, 50);
+        assert_eq!(cfg.vision_prompt, DEFAULT_VISION_PROMPT);
+        assert!(!cfg.show_drag_handle);
     }
 
     #[test]
-    fn screen_config_clamps_low_fps_and_high_chars() {
+    fn screen_config_clamps_low_fps_and_high_quality() {
         let cfg = ScreenConfig {
-            auto_refresh_fps: f64::NAN,
-            ocr_buffer_max_chars: 999_999,
+            capture_fps: f64::NAN,
+            jpeg_quality: 250,
+            max_tokens: 5_000,
             ..ScreenConfig::default()
         }
         .normalized();
-        assert_eq!(cfg.auto_refresh_fps, 1.0);
-        assert_eq!(cfg.ocr_buffer_max_chars, 10_000);
+        assert_eq!(cfg.capture_fps, 1.0);
+        assert_eq!(cfg.jpeg_quality, 90);
+        assert_eq!(cfg.max_tokens, 1000);
 
         let low = ScreenConfig {
-            auto_refresh_fps: 0.01,
-            ocr_buffer_max_chars: 9_000,
+            capture_fps: 0.01,
+            jpeg_quality: 1,
             ..ScreenConfig::default()
         }
         .normalized();
-        assert_eq!(low.auto_refresh_fps, 0.5);
-        assert_eq!(low.ocr_buffer_max_chars, 9_000);
+        assert_eq!(low.capture_fps, 0.5);
+        assert_eq!(low.jpeg_quality, 30);
     }
 }

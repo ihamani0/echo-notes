@@ -5,19 +5,20 @@ import { errorMessage } from "../lib/tauri";
 import { useAppStore } from "../store";
 import type {
   AppConfig,
+  CaptureFramePayload,
+  CursorPosPayload,
   ErrorPayload,
   FinalTranscriptPayload,
   InteractivePayload,
   LevelPayload,
   NotesCompletePayload,
-  OcrResultPayload,
   OverlayModePayload,
-  QaCompletePayload,
-  QaStartedPayload,
+  ScreenLoopPayload,
   SessionStartedPayload,
   SessionStoppedPayload,
   SessionStatus,
   TextPayload,
+  VisionCompletePayload,
 } from "../types";
 
 /**
@@ -72,20 +73,26 @@ export function useAppEvents(): void {
           register<OverlayModePayload>("overlay:mode", (payload) =>
             store().applyOverlayMode(payload.mode),
           ),
-          register<OcrResultPayload>("ocr:result", (payload) => store().applyOcrResult(payload)),
-          register<QaStartedPayload>("qa:started", (payload) =>
-            store().applyQaStarted(payload.pageCount, payload.coding),
+          register<CaptureFramePayload>("capture:frame", (payload) =>
+            store().applyCaptureFrame(payload),
           ),
-          register<TextPayload>("qa:chunk", (payload) => store().applyQaChunk(payload.text)),
-          register<QaCompletePayload>("qa:complete", (payload) => {
-            store().applyQaComplete(payload);
-            if (payload.error) store().pushToast("error", payload.error);
+          register<null>("screen:reset", () => store().resetScreenSession()),
+          register<ScreenLoopPayload>("screen:loop", (payload) =>
+            store().applyScreenLoop(payload.active),
+          ),
+          register<null>("vision:started", () => store().applyVisionStarted()),
+          register<string>("vision:chunk", (payload) => store().applyVisionChunk(payload)),
+          register<VisionCompletePayload>("vision:complete", (payload) => {
+            store().applyVisionComplete(payload);
           }),
+          register<CursorPosPayload>("cursor:pos", (payload) =>
+            store().setCursor({ x: payload.x, y: payload.y }),
+          ),
         ]);
 
         if (disposed) return;
         try {
-          const [config, status, snapshot, interactive, overlayMode, screen, ocrText] =
+          const [config, status, snapshot, interactive, overlayMode, screen] =
             await Promise.all([
               api.getConfig(),
               api.getStatus(),
@@ -93,7 +100,6 @@ export function useAppEvents(): void {
               api.getOverlayInteractive(),
               api.getOverlayMode(),
               api.getScreenState(),
-              api.getOcrText(),
             ]);
           if (!disposed) {
             store().hydrate({
@@ -103,7 +109,6 @@ export function useAppEvents(): void {
               interactive,
               overlayMode,
               screen,
-              ocrText,
             });
           }
         } catch (err) {

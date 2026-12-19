@@ -107,8 +107,10 @@ pub fn show_overlay(app: &AppHandle, cfg: &AppConfig) {
     };
     let state = app.state::<AppState>();
     if state.overlay_mode() == OverlayMode::Screen {
-        // Screen Assist fills the primary display and must keep accepting mouse input.
-        let _ = overlay.set_ignore_cursor_events(false);
+        // Screen Assist fills the primary display. A drag in progress keeps the
+        // overlay interactive even when click-through is the resting state.
+        let ignore_events = !state.is_interactive() && !state.drag_handle_enabled();
+        let _ = overlay.set_ignore_cursor_events(ignore_events);
         let _ = overlay.set_always_on_top(true);
         let _ = win32::apply_capture_protection(&overlay, cfg.capture_protection);
         let _ = overlay.show();
@@ -129,8 +131,10 @@ pub fn apply_overlay_interactive(app: &AppHandle, interactive: bool) {
     state.set_interactive_flag(interactive);
     if state.overlay_mode() == OverlayMode::Screen {
         state.update_saved_overlay_interactive(interactive);
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            let _ = overlay.set_ignore_cursor_events(false);
+        if !state.drag_handle_enabled() {
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.set_ignore_cursor_events(!interactive);
+            }
         }
     } else if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(!interactive);

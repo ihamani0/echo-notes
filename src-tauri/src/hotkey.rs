@@ -10,27 +10,30 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     ToggleRecording,
-    ScreenSolve,
-    ScreenAppend,
+    CaptureSolve,
+    CaptureFrame,
     ToggleOverlayMode,
+    ToggleScreenLoop,
 }
 
 impl Action {
     fn setting_name(self) -> &'static str {
         match self {
             Self::ToggleRecording => "Global shortcut",
-            Self::ScreenSolve => "Solve shortcut",
-            Self::ScreenAppend => "Add page shortcut",
+            Self::CaptureSolve => "Capture & Solve shortcut",
+            Self::CaptureFrame => "Capture Frame shortcut",
             Self::ToggleOverlayMode => "Screen Assist toggle shortcut",
+            Self::ToggleScreenLoop => "Screen loop shortcut",
         }
     }
 
     fn example(self) -> &'static str {
         match self {
             Self::ToggleRecording => "CommandOrControl+Shift+E",
-            Self::ScreenSolve => "CommandOrControl+Shift+Q",
-            Self::ScreenAppend => "CommandOrControl+Shift+W",
+            Self::CaptureSolve => "CommandOrControl+Shift+Q",
+            Self::CaptureFrame => "CommandOrControl+Shift+W",
             Self::ToggleOverlayMode => "CommandOrControl+Shift+1",
+            Self::ToggleScreenLoop => "CommandOrControl+Shift+L",
         }
     }
 }
@@ -99,15 +102,10 @@ fn parse_shortcut(action: Action, value: &str) -> Result<Shortcut, String> {
 fn validated_specs(cfg: &AppConfig) -> Result<Vec<(Action, Shortcut)>, String> {
     let entries = [
         (Action::ToggleRecording, cfg.global_shortcut.as_str()),
-        (
-            Action::ScreenSolve,
-            cfg.screen.capture_hotkey.as_str(),
-        ),
-        (Action::ScreenAppend, cfg.screen.append_hotkey.as_str()),
-        (
-            Action::ToggleOverlayMode,
-            cfg.screen.mode_hotkey.as_str(),
-        ),
+        (Action::CaptureSolve, cfg.screen.capture_hotkey.as_str()),
+        (Action::CaptureFrame, cfg.screen.frame_hotkey.as_str()),
+        (Action::ToggleOverlayMode, cfg.screen.mode_hotkey.as_str()),
+        (Action::ToggleScreenLoop, cfg.screen.loop_hotkey.as_str()),
     ];
     let mut parsed: Vec<(Action, Shortcut)> = Vec::with_capacity(entries.len());
     for (action, value) in entries {
@@ -185,21 +183,27 @@ pub fn unregister_all(app: &AppHandle) {
 async fn handle(app: &AppHandle, action: Action) {
     match action {
         Action::ToggleRecording => handle_recording(app).await,
-        Action::ScreenSolve => {
-            if let Err(err) = commands::screen_solve_impl(app).await {
-                tracing::warn!("Solve shortcut failed: {err}");
+        Action::CaptureSolve => {
+            if let Err(err) = commands::capture_and_solve_impl(app).await {
+                tracing::warn!("Capture & Solve shortcut failed: {err}");
                 events::emit_error(app, &err);
             }
         }
-        Action::ScreenAppend => {
-            if let Err(err) = commands::screen_add_page_impl(app).await {
-                tracing::warn!("Add page shortcut failed: {err}");
+        Action::CaptureFrame => {
+            if let Err(err) = commands::capture_frame_impl(app).await {
+                tracing::warn!("Capture Frame shortcut failed: {err}");
                 events::emit_error(app, &err);
             }
         }
         Action::ToggleOverlayMode => {
             if let Err(err) = commands::screen_toggle_impl(app).await {
                 tracing::warn!("Screen Assist toggle failed: {err}");
+                events::emit_error(app, &err);
+            }
+        }
+        Action::ToggleScreenLoop => {
+            if let Err(err) = commands::screen_loop_toggle_impl(app).await {
+                tracing::warn!("Screen loop shortcut failed: {err}");
                 events::emit_error(app, &err);
             }
         }
@@ -233,7 +237,7 @@ mod tests {
     fn default_shortcuts_are_valid_and_unique() {
         let cfg = AppConfig::default();
         let specs = validated_specs(&cfg).expect("defaults valid");
-        assert_eq!(specs.len(), 4);
+        assert_eq!(specs.len(), 5);
     }
 
     #[test]
@@ -251,7 +255,7 @@ mod tests {
         assert!(validated_specs(&cfg).unwrap_err().contains("cannot be empty"));
 
         let mut cfg = AppConfig::default();
-        cfg.screen.append_hotkey = "Q".into();
+        cfg.screen.frame_hotkey = "Q".into();
         assert!(validated_specs(&cfg)
             .unwrap_err()
             .contains("needs Ctrl, Alt, or Win"));

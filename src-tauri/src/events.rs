@@ -1,8 +1,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use crate::ocr::OcrWord;
-use crate::state::{OverlayMode, ScreenCapture};
+use crate::state::OverlayMode;
 
 pub const EVT_CONFIG_UPDATED: &str = "config:updated";
 pub const EVT_OVERLAY_INTERACTIVE: &str = "overlay:interactive";
@@ -17,10 +16,13 @@ pub const EVT_NOTES_CHUNK: &str = "notes:chunk";
 pub const EVT_NOTES_COMPLETE: &str = "notes:complete";
 pub const EVT_AUDIO_LEVEL: &str = "audio:level";
 pub const EVT_ERROR: &str = "error";
-pub const EVT_SCREEN_OCR_RESULT: &str = "ocr:result";
-pub const EVT_QA_STARTED: &str = "qa:started";
-pub const EVT_QA_CHUNK: &str = "qa:chunk";
-pub const EVT_QA_COMPLETE: &str = "qa:complete";
+pub const EVT_SCREEN_CAPTURE_FRAME: &str = "capture:frame";
+pub const EVT_SCREEN_RESET: &str = "screen:reset";
+pub const EVT_SCREEN_LOOP: &str = "screen:loop";
+pub const EVT_VISION_STARTED: &str = "vision:started";
+pub const EVT_VISION_CHUNK: &str = "vision:chunk";
+pub const EVT_VISION_COMPLETE: &str = "vision:complete";
+pub const EVT_CURSOR_POS: &str = "cursor:pos";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TextPayload {
@@ -75,28 +77,30 @@ pub struct OverlayModePayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OcrResultPayload {
-    pub capture: Option<ScreenCapture>,
-    pub page_count: usize,
-    /// Accumulated OCR text across the current pages (empty after a reset).
-    pub text: String,
-    /// Word boxes for the captured frame (empty after a reset).
-    pub words: Vec<OcrWord>,
+pub struct CaptureFramePayload {
+    pub image: String,
+    pub width: u32,
+    pub height: u32,
+    pub ts: String,
+    pub ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QaStartedPayload {
-    pub page_count: usize,
-    pub coding: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct QaCompletePayload {
+pub struct VisionCompletePayload {
     pub headline: String,
     pub detail: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CursorPosPayload {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenLoopPayload {
+    pub active: bool,
 }
 
 pub fn emit_config_updated(app: &AppHandle, config: &crate::config::AppConfig) {
@@ -187,44 +191,46 @@ pub fn emit_overlay_mode(app: &AppHandle, mode: OverlayMode) {
     let _ = app.emit(EVT_OVERLAY_MODE, OverlayModePayload { mode });
 }
 
-pub fn emit_ocr_result(
-    app: &AppHandle,
-    capture: Option<ScreenCapture>,
-    page_count: usize,
-    text: &str,
-    words: &[OcrWord],
-) {
+pub fn emit_capture_frame(app: &AppHandle, image: String, width: u32, height: u32, ts: String, ms: u64) {
     let _ = app.emit(
-        EVT_SCREEN_OCR_RESULT,
-        OcrResultPayload {
-            capture,
-            page_count,
-            text: text.to_string(),
-            words: words.to_vec(),
+        EVT_SCREEN_CAPTURE_FRAME,
+        CaptureFramePayload {
+            image,
+            width,
+            height,
+            ts,
+            ms,
         },
     );
 }
 
-pub fn emit_qa_started(app: &AppHandle, page_count: usize, coding: bool) {
-    let _ = app.emit(EVT_QA_STARTED, QaStartedPayload { page_count, coding });
+pub fn emit_screen_reset(app: &AppHandle) {
+    let _ = app.emit(EVT_SCREEN_RESET, ());
 }
 
-pub fn emit_qa_chunk(app: &AppHandle, text: &str) {
-    let _ = app.emit(
-        EVT_QA_CHUNK,
-        TextPayload {
-            text: text.to_string(),
-        },
-    );
+pub fn emit_screen_loop(app: &AppHandle, active: bool) {
+    let _ = app.emit(EVT_SCREEN_LOOP, ScreenLoopPayload { active });
 }
 
-pub fn emit_qa_complete(app: &AppHandle, headline: &str, detail: &str, error: Option<&str>) {
+pub fn emit_vision_started(app: &AppHandle) {
+    let _ = app.emit(EVT_VISION_STARTED, ());
+}
+
+pub fn emit_vision_chunk(app: &AppHandle, text: &str) {
+    let _ = app.emit(EVT_VISION_CHUNK, text.to_string());
+}
+
+pub fn emit_vision_complete(app: &AppHandle, headline: &str, detail: &str, error: Option<&str>) {
     let _ = app.emit(
-        EVT_QA_COMPLETE,
-        QaCompletePayload {
+        EVT_VISION_COMPLETE,
+        VisionCompletePayload {
             headline: headline.to_string(),
             detail: detail.to_string(),
             error: error.map(|s| s.to_string()),
         },
     );
+}
+
+pub fn emit_cursor_pos(app: &AppHandle, x: i32, y: i32) {
+    let _ = app.emit(EVT_CURSOR_POS, CursorPosPayload { x, y });
 }

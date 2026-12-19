@@ -23,7 +23,7 @@ pub struct ChatStream {
 }
 
 /// Send a streaming chat completion request and validate the HTTP response.
-/// Error strings are shared across notes generation and Visual Q&A.
+/// Error strings are shared across notes generation and Screen Assist.
 pub async fn open_chat_stream(
     client: &reqwest::Client,
     api_key: &str,

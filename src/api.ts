@@ -83,16 +83,36 @@ export function captureScreen(): Promise<CaptureDto> {
   return invoke<CaptureDto>("capture_screen");
 }
 
-export function ocrAndSolve(appendOcr: boolean): Promise<void> {
-  return invoke<void>("ocr_and_solve", { appendOcr });
+export function captureAndSolve(): Promise<void> {
+  return invoke<void>("capture_and_solve");
 }
 
-export function getOcrText(): Promise<string> {
-  return invoke<string>("get_ocr_text");
+export function captureFrameOnly(): Promise<void> {
+  return invoke<void>("capture_frame_only");
 }
 
-export function clearOcrBuffer(): Promise<void> {
-  return invoke<void>("clear_ocr_buffer");
+export function startScreenLoop(): Promise<void> {
+  return invoke<void>("start_screen_loop");
+}
+
+export function stopScreenLoop(): Promise<void> {
+  return invoke<void>("stop_screen_loop");
+}
+
+export function toggleScreenLoop(): Promise<boolean> {
+  return invoke<boolean>("toggle_screen_loop");
+}
+
+export function setClickThrough(clickThrough: boolean): Promise<void> {
+  return invoke<void>("set_click_through", { clickThrough });
+}
+
+export function enableDragHandle(): Promise<void> {
+  return invoke<void>("enable_drag_handle");
+}
+
+export function disableDragHandle(): Promise<void> {
+  return invoke<void>("disable_drag_handle");
 }
 
 export function setOverlayMode(mode: OverlayMode): Promise<void> {
@@ -111,20 +131,8 @@ export function exitScreenAssist(): Promise<void> {
   return invoke<void>("exit_screen_assist");
 }
 
-export function screenSolve(): Promise<void> {
-  return invoke<void>("screen_solve");
-}
-
-export function screenAddPage(): Promise<void> {
-  return invoke<void>("screen_add_page");
-}
-
 export function screenReset(): Promise<void> {
   return invoke<void>("screen_reset");
-}
-
-export function setScreenCoding(coding: boolean): Promise<boolean> {
-  return invoke<boolean>("set_screen_coding", { coding });
 }
 
 export function getScreenState(): Promise<ScreenSnapshot> {

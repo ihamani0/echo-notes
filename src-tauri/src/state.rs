@@ -1,11 +1,10 @@
 use crate::config::AppConfig;
 use crate::events;
-use crate::ocr::OcrWord;
 use crate::pipeline::PipelineCommand;
 use crate::session::TranscriptLine;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
 
@@ -66,25 +65,14 @@ impl OverlayMode {
     }
 }
 
-/// A captured frame plus its recognized text, as delivered to the overlay.
+/// A captured frame shown to the overlay. The image is a JPEG data URL.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenCapture {
-    /// `data:image/png;base64,...` full-resolution frame for the overlay.
     pub image: String,
     pub width: u32,
     pub height: u32,
-    pub text: String,
-    pub lines: Vec<String>,
-    pub words: Vec<OcrWord>,
     pub captured_at: String,
-}
-
-/// Backend copy of a captured page, including the downscaled image sent to OpenAI.
-#[derive(Debug, Clone)]
-pub struct ScreenPage {
-    pub capture: ScreenCapture,
-    pub vision_image: String,
 }
 
 /// Overlay geometry and notes-mode interactivity saved when Screen Assist opens.
@@ -98,9 +86,9 @@ pub struct SavedOverlay {
     pub visible: bool,
 }
 
-/// Streaming Visual Q&A state mirrored to the overlay.
+/// Streaming vision answer state mirrored to the overlay.
 #[derive(Debug, Clone, Default)]
-pub struct QaOutput {
+pub struct VisionOutput {
     pub streaming: bool,
     pub text: String,
     pub headline: String,
@@ -112,14 +100,13 @@ pub struct QaOutput {
 #[serde(rename_all = "camelCase")]
 pub struct ScreenSnapshot {
     pub mode: OverlayMode,
-    pub coding: bool,
     pub capture: Option<ScreenCapture>,
-    pub page_count: usize,
-    pub qa_streaming: bool,
-    pub qa_text: String,
-    pub qa_headline: String,
-    pub qa_detail: String,
-    pub qa_error: Option<String>,
+    pub vision_streaming: bool,
+    pub vision_chunk: String,
+    pub vision_headline: String,
+    pub vision_detail: String,
+    pub vision_error: Option<String>,
+    pub loop_active: bool,
 }
 
 pub struct AppState {
@@ -142,14 +129,18 @@ pub struct AppState {
     pub screen_lock: tokio::sync::Mutex<()>,
     pub overlay_mode: Mutex<OverlayMode>,
     pub saved_overlay: Mutex<Option<SavedOverlay>>,
-    pub screen_coding: AtomicBool,
-    pub screen_pages: RwLock<Vec<ScreenPage>>,
-    /// Accumulated OCR text across the current set of captured pages (newest text kept).
-    pub ocr_buffer: Mutex<String>,
-    /// Incremented whenever Visual Q&A is restarted/cancelled; stale tasks check it.
-    pub qa_generation: AtomicU64,
-    pub qa_cancel: Mutex<Option<oneshot::Sender<()>>>,
-    pub qa_output: RwLock<QaOutput>,
+    /// The latest frame shown behind the answer card.
+    pub screen_capture: RwLock<Option<ScreenCapture>>,
+    /// Difference hash of the latest captured frame, used by the screen loop.
+    pub screen_hash: Mutex<Option<u64>>,
+    /// Incremented whenever a vision answer is restarted/cancelled; stale tasks check it.
+    pub vision_generation: Arc<AtomicU64>,
+    pub vision_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    pub vision_output: RwLock<VisionOutput>,
+    pub screen_loop_active: AtomicBool,
+    pub screen_loop_stop: Mutex<Option<oneshot::Sender<()>>>,
+    pub screen_loop_generation: AtomicU64,
+    pub drag_handle_enabled: AtomicBool,
 }
 
 impl AppState {
@@ -172,12 +163,15 @@ impl AppState {
             screen_lock: tokio::sync::Mutex::new(()),
             overlay_mode: Mutex::new(OverlayMode::Notes),
             saved_overlay: Mutex::new(None),
-            screen_coding: AtomicBool::new(false),
-            screen_pages: RwLock::new(Vec::new()),
-            ocr_buffer: Mutex::new(String::new()),
-            qa_generation: AtomicU64::new(0),
-            qa_cancel: Mutex::new(None),
-            qa_output: RwLock::new(QaOutput::default()),
+            screen_capture: RwLock::new(None),
+            screen_hash: Mutex::new(None),
+            vision_generation: Arc::new(AtomicU64::new(0)),
+            vision_cancel: Mutex::new(None),
+            vision_output: RwLock::new(VisionOutput::default()),
+            screen_loop_active: AtomicBool::new(false),
+            screen_loop_stop: Mutex::new(None),
+            screen_loop_generation: AtomicU64::new(0),
+            drag_handle_enabled: AtomicBool::new(false),
         }
     }
 
@@ -271,81 +265,55 @@ impl AppState {
         }
     }
 
-    pub fn screen_coding(&self) -> bool {
-        self.screen_coding.load(Ordering::SeqCst)
+    pub fn screen_capture_snapshot(&self) -> Option<ScreenCapture> {
+        self.screen_capture.read().ok().and_then(|guard| guard.clone())
     }
 
-    pub fn set_screen_coding(&self, coding: bool) {
-        self.screen_coding.store(coding, Ordering::SeqCst);
-    }
-
-    pub fn screen_pages_snapshot(&self) -> Vec<ScreenPage> {
-        self.screen_pages
-            .read()
-            .map(|pages| pages.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn set_screen_pages(&self, pages: Vec<ScreenPage>) {
-        if let Ok(mut guard) = self.screen_pages.write() {
-            *guard = pages;
+    pub fn set_screen_capture(&self, capture: Option<ScreenCapture>) {
+        if let Ok(mut guard) = self.screen_capture.write() {
+            *guard = capture;
         }
     }
 
-    pub fn screen_page_count(&self) -> usize {
-        self.screen_pages.read().map(|pages| pages.len()).unwrap_or(0)
+    pub fn screen_hash_snapshot(&self) -> Option<u64> {
+        self.screen_hash.lock().ok().and_then(|guard| *guard)
     }
 
-    pub fn clear_screen_pages(&self) {
-        if let Ok(mut pages) = self.screen_pages.write() {
-            pages.clear();
+    pub fn set_screen_hash(&self, hash: Option<u64>) {
+        if let Ok(mut guard) = self.screen_hash.lock() {
+            *guard = hash;
         }
     }
 
-    pub fn ocr_buffer_snapshot(&self) -> String {
-        self.ocr_buffer
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+    pub fn clear_screen_hash(&self) {
+        self.set_screen_hash(None);
     }
 
-    pub fn set_ocr_buffer(&self, text: String) {
-        if let Ok(mut guard) = self.ocr_buffer.lock() {
-            *guard = text;
-        }
-    }
-
-    pub fn clear_ocr_buffer(&self) {
-        if let Ok(mut guard) = self.ocr_buffer.lock() {
-            guard.clear();
-        }
-    }
-
-    pub fn qa_output_snapshot(&self) -> QaOutput {
-        self.qa_output
+    pub fn vision_output_snapshot(&self) -> VisionOutput {
+        self.vision_output
             .read()
             .map(|output| output.clone())
             .unwrap_or_default()
     }
 
-    pub fn qa_begin(&self) {
-        if let Ok(mut output) = self.qa_output.write() {
-            *output = QaOutput {
+    pub fn vision_begin(&self) {
+        if let Ok(mut output) = self.vision_output.write() {
+            *output = VisionOutput {
                 streaming: true,
-                ..QaOutput::default()
+                ..VisionOutput::default()
             };
         }
     }
 
-    pub fn qa_append_text(&self, text: &str) {
-        if let Ok(mut output) = self.qa_output.write() {
+    pub fn vision_append_text(&self, text: &str) {
+        if let Ok(mut output) = self.vision_output.write() {
             output.text.push_str(text);
         }
     }
 
-    pub fn qa_complete(&self, headline: &str, detail: &str, error: Option<&str>) {
-        if let Ok(mut output) = self.qa_output.write() {
-            *output = QaOutput {
+    pub fn vision_complete(&self, headline: &str, detail: &str, error: Option<&str>) {
+        if let Ok(mut output) = self.vision_output.write() {
+            *output = VisionOutput {
                 streaming: false,
                 text: String::new(),
                 headline: headline.to_string(),
@@ -355,44 +323,82 @@ impl AppState {
         }
     }
 
-    pub fn qa_reset_output(&self) {
-        if let Ok(mut output) = self.qa_output.write() {
-            *output = QaOutput::default();
+    pub fn vision_reset_output(&self) {
+        if let Ok(mut output) = self.vision_output.write() {
+            *output = VisionOutput::default();
         }
     }
 
-    /// Increment the QA generation and signal any in-flight answer to stop.
-    pub fn cancel_qa_tasks(&self) {
-        self.qa_generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut guard) = self.qa_cancel.lock() {
+    pub fn set_vision_cancel(&self, sender: Option<oneshot::Sender<()>>) {
+        if let Ok(mut guard) = self.vision_cancel.lock() {
+            *guard = sender;
+        }
+    }
+
+    /// Increment the vision generation and signal any in-flight answer to stop.
+    pub fn cancel_vision_tasks(&self) {
+        self.vision_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.vision_cancel.lock() {
             if let Some(cancel) = guard.take() {
                 let _ = cancel.send(());
             }
         }
     }
 
-    /// Clear captured pages, pending QA, and Coding mode for a fresh Screen Assist session.
+    pub fn screen_loop_active(&self) -> bool {
+        self.screen_loop_active.load(Ordering::SeqCst)
+    }
+
+    pub fn set_screen_loop_active(&self, active: bool) {
+        self.screen_loop_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn set_screen_loop_stop(&self, sender: Option<oneshot::Sender<()>>) {
+        if let Ok(mut guard) = self.screen_loop_stop.lock() {
+            *guard = sender;
+        }
+    }
+
+    /// Stop the screen loop task, if one is running.
+    pub fn stop_screen_loop(&self) {
+        self.screen_loop_generation.fetch_add(1, Ordering::SeqCst);
+        self.set_screen_loop_active(false);
+        if let Ok(mut guard) = self.screen_loop_stop.lock() {
+            if let Some(stop) = guard.take() {
+                let _ = stop.send(());
+            }
+        }
+    }
+
+    pub fn drag_handle_enabled(&self) -> bool {
+        self.drag_handle_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_drag_handle_enabled(&self, enabled: bool) {
+        self.drag_handle_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Clear the captured frame, pending answer, and screen loop for a fresh session.
     pub fn reset_screen_session(&self) {
-        self.cancel_qa_tasks();
-        self.clear_screen_pages();
-        self.clear_ocr_buffer();
-        self.screen_coding.store(false, Ordering::SeqCst);
-        self.qa_reset_output();
+        self.cancel_vision_tasks();
+        self.stop_screen_loop();
+        self.set_screen_capture(None);
+        self.clear_screen_hash();
+        self.vision_reset_output();
+        self.set_drag_handle_enabled(false);
     }
 
     pub fn screen_snapshot(&self) -> ScreenSnapshot {
-        let pages = self.screen_pages_snapshot();
-        let qa = self.qa_output_snapshot();
+        let vision = self.vision_output_snapshot();
         ScreenSnapshot {
             mode: self.overlay_mode(),
-            coding: self.screen_coding(),
-            capture: pages.last().map(|page| page.capture.clone()),
-            page_count: pages.len(),
-            qa_streaming: qa.streaming,
-            qa_text: qa.text,
-            qa_headline: qa.headline,
-            qa_detail: qa.detail,
-            qa_error: qa.error,
+            capture: self.screen_capture_snapshot(),
+            vision_streaming: vision.streaming,
+            vision_chunk: vision.text,
+            vision_headline: vision.headline,
+            vision_detail: vision.detail,
+            vision_error: vision.error,
+            loop_active: self.screen_loop_active(),
         }
     }
 }

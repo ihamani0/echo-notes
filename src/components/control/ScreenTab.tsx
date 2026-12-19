@@ -4,13 +4,17 @@ import { prettyShortcut } from "../../lib/format";
 import { errorMessage } from "../../lib/tauri";
 import { useAppStore } from "../../store";
 import {
-  DEFAULT_QA_PROMPT,
-  DEFAULT_SCREEN_APPEND_HOTKEY,
+  DEFAULT_CAPTURE_FPS,
+  DEFAULT_DEDUPE_THRESHOLD,
+  DEFAULT_JPEG_QUALITY,
   DEFAULT_SCREEN_CAPTURE_HOTKEY,
-  DEFAULT_SCREEN_FPS,
-  DEFAULT_SCREEN_LANGUAGE,
-  DEFAULT_SCREEN_MAX_CHARS,
+  DEFAULT_SCREEN_FRAME_HOTKEY,
+  DEFAULT_SCREEN_LOOP_HOTKEY,
   DEFAULT_SCREEN_MODE_HOTKEY,
+  DEFAULT_VISION_DETAIL,
+  DEFAULT_VISION_MAX_TOKENS,
+  DEFAULT_VISION_MODEL,
+  DEFAULT_VISION_PROMPT,
   type AppConfig,
   type ScreenConfig,
 } from "../../types";
@@ -25,30 +29,33 @@ interface ScreenTabProps {
 
 type ScreenAction = "open" | "exit" | "capture";
 
-const MIN_BUFFER_CHARS = 500;
-const MAX_BUFFER_CHARS = 10000;
-
-const SELECT_CLASS =
-  "w-full appearance-none rounded-xl border border-white/10 bg-ink-900/80 py-2.5 pl-3.5 pr-9 text-sm text-zinc-100 shadow-inner shadow-black/20 transition focus:border-indigo-400/70 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-50";
-
 const FPS_OPTIONS: { value: number; label: string }[] = [
   { value: 0.5, label: "Every 2 seconds (0.5 fps)" },
   { value: 1, label: "Every second (1 fps)" },
   { value: 2, label: "Every 0.5 seconds (2 fps)" },
+  { value: 4, label: "Every 0.25 seconds (4 fps)" },
 ];
 
-const OCR_LANGUAGES: { value: string; label: string }[] = [
-  { value: "en-US", label: "English (United States)" },
-  { value: "en-GB", label: "English (United Kingdom)" },
-  { value: "fr-FR", label: "French (France)" },
-  { value: "de-DE", label: "German (Germany)" },
-  { value: "es-ES", label: "Spanish (Spain)" },
-  { value: "it-IT", label: "Italian (Italy)" },
-  { value: "pt-BR", label: "Portuguese (Brazil)" },
-  { value: "ja-JP", label: "Japanese (Japan)" },
-  { value: "zh-Hans-CN", label: "Chinese (Simplified, China)" },
-  { value: "zh-Hant-TW", label: "Chinese (Traditional, Taiwan)" },
+const DETAIL_OPTIONS: { value: string; label: string }[] = [
+  { value: "low", label: "Low — faster, fewer image tokens" },
+  { value: "high", label: "High — finer detail" },
+  { value: "auto", label: "Auto — let OpenAI choose" },
 ];
+
+const SELECT_CLASS =
+  "w-full appearance-none rounded-xl border border-white/10 bg-ink-900/80 py-2.5 pl-3.5 pr-9 text-sm text-zinc-100 shadow-inner shadow-black/20 transition focus:border-indigo-400/70 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-50";
+
+const JPEG_MIN = 30;
+const JPEG_MAX = 90;
+const DEDUPE_MIN = 0;
+const DEDUPE_MAX = 32;
+const TOKENS_MIN = 50;
+const TOKENS_MAX = 1000;
+
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
 
 export function ScreenTab({ draft, update }: ScreenTabProps) {
   const pushToast = useAppStore((state) => state.pushToast);
@@ -99,12 +106,13 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
     }
   };
 
-  const fps = draft.screen.autoRefreshFps;
+  const fps = draft.screen.captureFps;
   const fpsIsListed = FPS_OPTIONS.some((option) => option.value === fps);
-  const language = draft.screen.ocrLanguage.trim() || DEFAULT_SCREEN_LANGUAGE;
-  const languageIsListed = OCR_LANGUAGES.some((option) => option.value === language);
-  const qaPromptIsDefault =
-    draft.screen.qaPrompt.trim().length === 0 || draft.screen.qaPrompt === DEFAULT_QA_PROMPT;
+  const detail = draft.screen.visionDetail.trim().toLowerCase() || DEFAULT_VISION_DETAIL;
+  const detailIsListed = DETAIL_OPTIONS.some((option) => option.value === detail);
+  const promptIsDefault =
+    draft.screen.visionPrompt.trim().length === 0 ||
+    draft.screen.visionPrompt === DEFAULT_VISION_PROMPT;
   const hasOpenAiKey = draft.openaiApiKey.trim().length > 0;
 
   return (
@@ -112,7 +120,7 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
       <div className="space-y-3.5">
         <Panel
           title="Screen Assist"
-          description="Capture the primary display, recognize on-screen text with Windows OCR, and stream a Visual Q&A answer inside a full-screen overlay."
+          description="Capture the primary display as JPEG and send it to an OpenAI multimodal model. Answers stream into a cursor-following card inside a full-screen overlay."
         >
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -154,8 +162,8 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
             <div className="mt-3 flex items-start gap-2.5 rounded-xl border border-amber-400/20 bg-amber-400/[0.06] px-3 py-2 text-[11px] leading-relaxed text-amber-100/85">
               <Icon name="alert" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
               <p>
-                Add an OpenAI API key on the General tab to receive Visual Q&amp;A answers.
-                Capture, OCR, and word highlights work without it.
+                Add an OpenAI API key on the General tab to receive Screen Assist answers.
+                Capture still works without it.
               </p>
             </div>
           ) : null}
@@ -164,22 +172,23 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
             <li className="flex gap-2.5">
               <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
               <span>
-                Captures the primary display on Windows 10/11 and recognizes on-screen text with
-                the built-in Windows OCR engine.
+                Captures the primary display on Windows 10/11, scales it to at most 1600 px on the
+                long edge, and encodes it as a JPEG before sending it to OpenAI.
               </span>
             </li>
             <li className="flex gap-2.5">
               <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
               <span>
-                The overlay shows the captured frame with word highlights, a cursor-following
-                answer card, and controls for Coding, Solve, Add page, Reset, and Exit.
+                The answer appears in a non-clickable card that follows the cursor. Use the card's
+                drag handle to pin it somewhere else; double-click the handle to make it follow the
+                cursor again.
               </span>
             </li>
             <li className="flex gap-2.5">
               <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
               <span>
-                Test capture checks primary-display capture and reports the frame size without
-                running OCR or sending anything to OpenAI.
+                The screen loop captures on a timer, compares a 64-bit difference hash with the
+                previous frame, and only asks the vision model when the screen changes.
               </span>
             </li>
           </ul>
@@ -192,7 +201,7 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
           <div className="space-y-4">
             <Field
               label="Capture & solve"
-              hint={`Captures the primary display, recognizes text, and starts a fresh answer. Defaults to ${prettyShortcut(DEFAULT_SCREEN_CAPTURE_HOTKEY)}.`}
+              hint={`Captures the primary display and streams a fresh answer. Defaults to ${prettyShortcut(DEFAULT_SCREEN_CAPTURE_HOTKEY)}.`}
             >
               <ShortcutRecorder
                 value={draft.screen.captureHotkey}
@@ -202,14 +211,14 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
               />
             </Field>
             <Field
-              label="Add page"
-              hint={`Captures another page and includes it with the current pages in the next answer. Defaults to ${prettyShortcut(DEFAULT_SCREEN_APPEND_HOTKEY)}.`}
+              label="Capture frame"
+              hint={`Captures the primary display without calling the vision model. Defaults to ${prettyShortcut(DEFAULT_SCREEN_FRAME_HOTKEY)}.`}
             >
               <ShortcutRecorder
-                value={draft.screen.appendHotkey}
-                onChange={(appendHotkey) => updateScreen({ appendHotkey })}
-                defaultValue={DEFAULT_SCREEN_APPEND_HOTKEY}
-                label="add page shortcut"
+                value={draft.screen.frameHotkey}
+                onChange={(frameHotkey) => updateScreen({ frameHotkey })}
+                defaultValue={DEFAULT_SCREEN_FRAME_HOTKEY}
+                label="capture frame shortcut"
               />
             </Field>
             <Field
@@ -223,18 +232,29 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
                 label="Screen Assist mode shortcut"
               />
             </Field>
+            <Field
+              label="Toggle screen loop"
+              hint={`Starts or stops periodic capture and solve while Screen Assist is open. Defaults to ${prettyShortcut(DEFAULT_SCREEN_LOOP_HOTKEY)}.`}
+            >
+              <ShortcutRecorder
+                value={draft.screen.loopHotkey}
+                onChange={(loopHotkey) => updateScreen({ loopHotkey })}
+                defaultValue={DEFAULT_SCREEN_LOOP_HOTKEY}
+                label="screen loop shortcut"
+              />
+            </Field>
           </div>
         </Panel>
 
         <Panel
-          title="Capture & OCR"
-          description="Control how the overlay refreshes the captured frame and which language Windows OCR prefers."
+          title="Capture"
+          description="Control the JPEG sent to OpenAI and how the screen loop detects changes."
         >
           <div className="space-y-4">
             <Field
-              label="Auto-refresh rate"
+              label="Capture rate"
               htmlFor="screen-fps"
-              hint="How often the captured frame behind the overlay refreshes while Screen Assist is open."
+              hint="How often the screen loop captures the primary display while it is running."
             >
               <div className="relative">
                 <select
@@ -242,7 +262,7 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
                   name="screen-fps"
                   value={String(fps)}
                   onChange={(event) =>
-                    updateScreen({ autoRefreshFps: Number(event.target.value) })
+                    updateScreen({ captureFps: Number(event.target.value) })
                   }
                   className={SELECT_CLASS}
                 >
@@ -252,7 +272,7 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
                   {FPS_OPTIONS.map((option) => (
                     <option key={option.value} value={String(option.value)}>
                       {option.label}
-                      {option.value === DEFAULT_SCREEN_FPS ? " — default" : ""}
+                      {option.value === DEFAULT_CAPTURE_FPS ? " — default" : ""}
                     </option>
                   ))}
                 </select>
@@ -263,91 +283,90 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
             </Field>
 
             <Field
-              label="OCR language"
-              htmlFor="screen-ocr-language"
-              hint="Preferred Windows OCR language tag. Install the matching language pack and OCR feature in Windows Settings if recognition is unavailable; Echo Notes falls back to your Windows profile languages."
-            >
-              <div className="relative">
-                <select
-                  id="screen-ocr-language"
-                  name="screen-ocr-language"
-                  value={language}
-                  onChange={(event) => updateScreen({ ocrLanguage: event.target.value })}
-                  className={SELECT_CLASS}
-                >
-                  {!languageIsListed ? (
-                    <option value={language}>Saved language — {language}</option>
-                  ) : null}
-                  {OCR_LANGUAGES.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label} ({option.value})
-                      {option.value === DEFAULT_SCREEN_LANGUAGE ? " — default" : ""}
-                    </option>
-                  ))}
-                </select>
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500">
-                  <Icon name="chevronDown" className="h-4 w-4" />
-                </span>
-              </div>
-            </Field>
-
-            <Field
-              label="OCR buffer limit"
-              htmlFor="screen-max-chars"
-              hint={`Maximum recognized characters kept across pages, from ${MIN_BUFFER_CHARS} to ${MAX_BUFFER_CHARS.toLocaleString("en-US")}. Defaults to ${DEFAULT_SCREEN_MAX_CHARS.toLocaleString("en-US")}. Out-of-range values are adjusted when you save.`}
+              label="JPEG quality"
+              htmlFor="screen-jpeg-quality"
+              hint={`JPEG quality for the image sent to OpenAI, from ${JPEG_MIN} to ${JPEG_MAX}. Defaults to ${DEFAULT_JPEG_QUALITY}; out-of-range values are adjusted when you save.`}
             >
               <TextInput
-                id="screen-max-chars"
-                name="screen-max-chars"
+                id="screen-jpeg-quality"
+                name="screen-jpeg-quality"
                 type="number"
                 inputMode="numeric"
-                min={MIN_BUFFER_CHARS}
-                max={MAX_BUFFER_CHARS}
-                step={100}
-                value={draft.screen.ocrBufferMaxChars}
+                min={JPEG_MIN}
+                max={JPEG_MAX}
+                step={5}
+                value={draft.screen.jpegQuality}
                 onChange={(event) => {
                   const next = event.target.valueAsNumber;
-                  if (Number.isFinite(next)) {
-                    updateScreen({ ocrBufferMaxChars: Math.round(next) });
-                  }
+                  if (Number.isFinite(next)) updateScreen({ jpegQuality: Math.round(next) });
                 }}
-                onBlur={() => {
-                  const current = Number.isFinite(draft.screen.ocrBufferMaxChars)
-                    ? Math.round(draft.screen.ocrBufferMaxChars)
-                    : DEFAULT_SCREEN_MAX_CHARS;
-                  const clamped = Math.min(
-                    MAX_BUFFER_CHARS,
-                    Math.max(MIN_BUFFER_CHARS, current),
-                  );
-                  if (clamped !== draft.screen.ocrBufferMaxChars) {
-                    updateScreen({ ocrBufferMaxChars: clamped });
-                  }
+                onBlur={() =>
+                  updateScreen({
+                    jpegQuality: clampInt(
+                      draft.screen.jpegQuality,
+                      JPEG_MIN,
+                      JPEG_MAX,
+                      DEFAULT_JPEG_QUALITY,
+                    ),
+                  })
+                }
+                className="max-w-[220px] tabular-nums"
+              />
+            </Field>
+
+            <Field
+              label="Change threshold"
+              htmlFor="screen-dedupe"
+              hint={`Maximum 64-bit difference-hash distance that still counts as the same frame, from ${DEDUPE_MIN} to ${DEDUPE_MAX}. Defaults to ${DEFAULT_DEDUPE_THRESHOLD}.`}
+            >
+              <TextInput
+                id="screen-dedupe"
+                name="screen-dedupe"
+                type="number"
+                inputMode="numeric"
+                min={DEDUPE_MIN}
+                max={DEDUPE_MAX}
+                step={1}
+                value={draft.screen.dedupeThreshold}
+                onChange={(event) => {
+                  const next = event.target.valueAsNumber;
+                  if (Number.isFinite(next)) updateScreen({ dedupeThreshold: Math.round(next) });
                 }}
+                onBlur={() =>
+                  updateScreen({
+                    dedupeThreshold: clampInt(
+                      draft.screen.dedupeThreshold,
+                      DEDUPE_MIN,
+                      DEDUPE_MAX,
+                      DEFAULT_DEDUPE_THRESHOLD,
+                    ),
+                  })
+                }
                 className="max-w-[220px] tabular-nums"
               />
             </Field>
 
             <ToggleRow
-              title="Show word highlights"
-              description="Draw subtle boxes over text recognized on the captured frame."
-              checked={draft.screen.showWordHighlights}
-              onChange={(showWordHighlights) => updateScreen({ showWordHighlights })}
-              icon={<Icon name="eye" className="h-3.5 w-3.5" />}
+              title="Show drag handle"
+              description="Adds a 24×24 handle to the answer card so it can be pinned instead of following the cursor."
+              checked={draft.screen.showDragHandle}
+              onChange={(showDragHandle) => updateScreen({ showDragHandle })}
+              icon={<Icon name="layers" className="h-3.5 w-3.5" />}
             />
           </div>
         </Panel>
 
         <Panel
-          title="Visual Q&A"
-          description="OpenAI reads each captured frame and its recognized text to stream an answer. Uses the OpenAI key and model from the General tab."
+          title="Vision"
+          description="OpenAI reads each captured JPEG and streams a two-line answer. Uses the OpenAI API key from the General tab."
           action={
-            !qaPromptIsDefault ? (
+            !promptIsDefault ? (
               <Button
                 variant="ghost"
                 size="sm"
                 className="h-7 rounded-lg px-2 text-[11px]"
-                onClick={() => updateScreen({ qaPrompt: DEFAULT_QA_PROMPT })}
-                title="Restore the built-in Visual Q&A prompt"
+                onClick={() => updateScreen({ visionPrompt: DEFAULT_VISION_PROMPT })}
+                title="Restore the built-in Screen Assist prompt"
               >
                 <Icon name="reset" className="h-3.5 w-3.5" />
                 Reset default
@@ -356,27 +375,100 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
           }
         >
           <div className="space-y-4">
-            <ToggleRow
-              title="Auto-solve on capture"
-              description="After each automatic frame refresh, also capture a fresh page and stream an answer. Leave this off to get answers only when you press Solve or use the shortcut."
-              checked={draft.screen.autoSolve}
-              onChange={(autoSolve) => updateScreen({ autoSolve })}
-              icon={<Icon name="sparkles" className="h-3.5 w-3.5" />}
-            />
+            <Field
+              label="Vision model"
+              htmlFor="screen-vision-model"
+              hint={`OpenAI multimodal model used for Screen Assist. Defaults to ${DEFAULT_VISION_MODEL}.`}
+            >
+              <TextInput
+                id="screen-vision-model"
+                name="screen-vision-model"
+                value={draft.screen.visionModel}
+                placeholder={DEFAULT_VISION_MODEL}
+                onChange={(event) => updateScreen({ visionModel: event.target.value })}
+                onBlur={() => {
+                  if (!draft.screen.visionModel.trim()) {
+                    updateScreen({ visionModel: DEFAULT_VISION_MODEL });
+                  }
+                }}
+                className="max-w-[320px]"
+              />
+            </Field>
 
             <Field
-              label="Visual Q&A prompt"
-              htmlFor="screen-qa-prompt"
-              hint="The system instruction sent with each captured frame. {{text}} is replaced with the recognized screen text. Leaving this blank restores the default prompt when you save."
+              label="Image detail"
+              htmlFor="screen-vision-detail"
+              hint="Passed to OpenAI as the image detail hint. Low is fastest and uses fewer tokens."
+            >
+              <div className="relative max-w-[320px]">
+                <select
+                  id="screen-vision-detail"
+                  name="screen-vision-detail"
+                  value={detail}
+                  onChange={(event) => updateScreen({ visionDetail: event.target.value })}
+                  className={SELECT_CLASS}
+                >
+                  {!detailIsListed ? (
+                    <option value={detail}>Saved detail — {detail}</option>
+                  ) : null}
+                  {DETAIL_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                      {option.value === DEFAULT_VISION_DETAIL ? " — default" : ""}
+                    </option>
+                  ))}
+                </select>
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500">
+                  <Icon name="chevronDown" className="h-4 w-4" />
+                </span>
+              </div>
+            </Field>
+
+            <Field
+              label="Max answer tokens"
+              htmlFor="screen-max-tokens"
+              hint={`Upper bound on tokens returned for each answer, from ${TOKENS_MIN} to ${TOKENS_MAX}. Defaults to ${DEFAULT_VISION_MAX_TOKENS}.`}
+            >
+              <TextInput
+                id="screen-max-tokens"
+                name="screen-max-tokens"
+                type="number"
+                inputMode="numeric"
+                min={TOKENS_MIN}
+                max={TOKENS_MAX}
+                step={50}
+                value={draft.screen.maxTokens}
+                onChange={(event) => {
+                  const next = event.target.valueAsNumber;
+                  if (Number.isFinite(next)) updateScreen({ maxTokens: Math.round(next) });
+                }}
+                onBlur={() =>
+                  updateScreen({
+                    maxTokens: clampInt(
+                      draft.screen.maxTokens,
+                      TOKENS_MIN,
+                      TOKENS_MAX,
+                      DEFAULT_VISION_MAX_TOKENS,
+                    ),
+                  })
+                }
+                className="max-w-[220px] tabular-nums"
+              />
+            </Field>
+
+            <Field
+              label="Vision prompt"
+              htmlFor="screen-vision-prompt"
+              hint="The system instruction sent with every captured frame. Leaving this blank restores the default prompt when you save."
             >
               <Textarea
-                id="screen-qa-prompt"
-                name="screen-qa-prompt"
-                aria-label="Visual Q&A prompt"
+                id="screen-vision-prompt"
+                name="screen-vision-prompt"
+                aria-label="Vision prompt"
                 rows={8}
-                value={draft.screen.qaPrompt}
-                placeholder={DEFAULT_QA_PROMPT}
-                onChange={(event) => updateScreen({ qaPrompt: event.target.value })}
+                value={draft.screen.visionPrompt}
+                placeholder={DEFAULT_VISION_PROMPT}
+                onChange={(event) => updateScreen({ visionPrompt: event.target.value })}
                 className="scroll-slim min-h-[152px] text-xs leading-relaxed"
                 spellCheck
               />

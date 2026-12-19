@@ -1,19 +1,18 @@
 //! Tauri commands exposed to the React frontends.
 
 use crate::audio::{self, AudioDeviceInfo};
-use crate::capture::{self, CapturedFrame};
+use crate::capture;
 use crate::config::{self, AppConfig, AppInfo};
 use crate::error::AppError;
 use crate::events;
 use crate::llm;
-use crate::ocr;
 use crate::pipeline::{self, PipelineCommand};
-use crate::qa;
 use crate::session;
 use crate::state::{
-    AppState, OverlayMode, SavedOverlay, ScreenCapture, ScreenPage, ScreenSnapshot, SessionPhase,
+    AppState, OverlayMode, SavedOverlay, ScreenCapture, ScreenSnapshot, SessionPhase,
     SessionSnapshot, SessionStatus,
 };
+use crate::vision;
 use crate::win32;
 use base64::Engine as _;
 use serde::Serialize;
@@ -23,7 +22,6 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State};
 use tokio::sync::oneshot;
 
-const MAX_SCREEN_PAGES: usize = 4;
 const OVERLAY_SETTLE: Duration = Duration::from_millis(140);
 
 async fn pipeline_request(
@@ -99,6 +97,10 @@ pub fn save_config(
     let model = &next.openai_model;
     if model.contains(['\n', '\r']) || model.len() > 100 {
         return Err("The OpenAI model name is not valid.".to_string());
+    }
+    let vision_model = &next.screen.vision_model;
+    if vision_model.contains(['\n', '\r']) || vision_model.len() > 100 {
+        return Err("The Screen Assist vision model name is not valid.".to_string());
     }
 
     let previous = state.config_snapshot();
@@ -359,10 +361,10 @@ pub async fn quit_app(app: AppHandle) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Screen Assist: primary-display capture, Windows OCR, and Visual Q&A
+// Screen Assist: primary-display capture, streaming vision answers, and loop
 // ---------------------------------------------------------------------------
 
-/// Full-resolution PNG returned by `capture_screen`.
+/// Full-resolution PNG returned by `capture_screen` (used by Test capture).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureDto {
@@ -372,14 +374,15 @@ pub struct CaptureDto {
     pub ts: String,
 }
 
-fn emit_screen_reset(app: &AppHandle) {
-    events::emit_ocr_result(app, None, 0, "", &[]);
-    events::emit_qa_complete(app, "", "", None);
-}
-
 fn show_screen_overlay(app: &AppHandle) {
     let cfg = app.state::<AppState>().config_snapshot();
     pipeline::show_overlay(app, &cfg);
+}
+
+fn emit_screen_reset(app: &AppHandle) {
+    events::emit_screen_reset(app);
+    events::emit_screen_loop(app, false);
+    events::emit_vision_complete(app, "", "", None);
 }
 
 /// Resize the overlay to the primary monitor's physical bounds and enter Screen
@@ -468,8 +471,8 @@ fn enter_screen_mode_locked(app: &AppHandle, show: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Leave Screen Assist: cancel pending answers, clear screen pages, and restore
-/// the saved notes overlay bounds, click-through behavior, and visibility.
+/// Leave Screen Assist: cancel pending answers, stop the loop, and restore the
+/// saved notes overlay bounds, click-through behavior, and visibility.
 fn exit_screen_mode_locked(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.overlay_mode() != OverlayMode::Screen {
@@ -571,7 +574,7 @@ pub async fn exit_screen_assist(app: AppHandle) -> Result<(), String> {
     screen_exit_impl(&app).await
 }
 
-/// Capture the primary display as a full-resolution PNG for the overlay backdrop.
+/// Capture the primary display as a full-resolution PNG (Test capture).
 #[tauri::command]
 pub async fn capture_screen(app: AppHandle) -> Result<CaptureDto, String> {
     let state = app.state::<AppState>();
@@ -591,179 +594,258 @@ pub async fn capture_screen(app: AppHandle) -> Result<CaptureDto, String> {
     .map_err(String::from)
 }
 
-async fn capture_page(language: &str) -> Result<ScreenPage, AppError> {
-    let language = language.to_string();
-    let (frame, width, height, image, vision_image) = tokio::task::spawn_blocking(
-        move || -> Result<(CapturedFrame, u32, u32, String, String), AppError> {
-            let frame = capture::capture_primary()?;
-            let width = frame.width;
-            let height = frame.height;
-            let png = capture::encode_png(&frame)?;
-            let image = capture::png_data_url(&png);
-            let vision_png = frame.vision_png(capture::VISION_MAX_EDGE)?;
-            let vision_image = capture::png_data_url(&vision_png);
-            Ok((frame, width, height, image, vision_image))
-        },
-    )
-    .await
-    .map_err(|err| {
-        AppError::message(format!(
-            "The screen capture task stopped unexpectedly: {err}"
-        ))
-    })??;
+struct VisionFrame {
+    jpeg: Vec<u8>,
+    image: String,
+    width: u32,
+    height: u32,
+    hash: u64,
+    ms: u64,
+}
 
-    let recognized = ocr::recognize(frame, &language).await?;
-    Ok(ScreenPage {
-        capture: ScreenCapture {
+/// Capture the primary display and encode the JPEG sent to the vision model.
+/// The overlay is hidden briefly when capture protection is off so it never
+/// appears in its own frame.
+async fn capture_vision_frame(app: &AppHandle, quality: u8) -> Result<VisionFrame, AppError> {
+    let started = std::time::Instant::now();
+    let capture_protection = app
+        .state::<AppState>()
+        .config_snapshot()
+        .capture_protection;
+    let hide_overlay = !capture_protection;
+    if hide_overlay {
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.hide();
+        }
+        tokio::time::sleep(OVERLAY_SETTLE).await;
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || -> Result<VisionFrame, AppError> {
+        let frame = capture::capture_primary()?;
+        let jpeg = frame.vision_jpeg(capture::VISION_MAX_EDGE, quality)?;
+        let image = capture::jpeg_data_url(&jpeg);
+        let hash = capture::dhash(&frame);
+        Ok(VisionFrame {
+            jpeg,
             image,
-            width,
-            height,
-            text: recognized.text,
-            lines: recognized.lines,
-            words: recognized.words,
-            captured_at: chrono::Utc::now().to_rfc3339(),
-        },
-        vision_image,
+            width: frame.width,
+            height: frame.height,
+            hash,
+            ms: 0,
+        })
+    })
+    .await;
+    let outcome = match outcome {
+        Ok(inner) => inner,
+        Err(err) => Err(AppError::message(format!(
+            "The screen capture task stopped unexpectedly: {err}"
+        ))),
+    };
+
+    // Always bring the overlay back, even when capture or encoding fails.
+    if hide_overlay {
+        show_screen_overlay(app);
+    }
+
+    outcome.map(|frame| VisionFrame {
+        ms: started.elapsed().as_millis() as u64,
+        ..frame
     })
 }
 
-/// Keep the newest `max_chars` characters of the accumulated OCR text.
-fn cap_ocr_newest(text: &str, max_chars: usize) -> String {
-    let max_chars = max_chars.max(1);
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    text.chars().skip(count - max_chars).collect()
-}
-
-/// Combine OCR text across pages, capped at a character boundary while keeping the newest text.
-pub(crate) fn merge_ocr_text(previous: &str, next: &str, max_chars: usize) -> String {
-    let combined = match (previous.trim().is_empty(), next.trim().is_empty()) {
-        (true, _) => next.to_string(),
-        (_, true) => previous.to_string(),
-        (false, false) => format!("{}
-{}", previous.trim_end(), next.trim_start()),
+/// Store the latest capture, remember its hash, and notify the overlay.
+fn publish_capture(app: &AppHandle, frame: &VisionFrame) {
+    let ts = chrono::Utc::now().to_rfc3339();
+    let capture = ScreenCapture {
+        image: frame.image.clone(),
+        width: frame.width,
+        height: frame.height,
+        captured_at: ts.clone(),
     };
-    cap_ocr_newest(&combined, max_chars)
+    let state = app.state::<AppState>();
+    state.set_screen_capture(Some(capture));
+    state.set_screen_hash(Some(frame.hash));
+    events::emit_capture_frame(
+        app,
+        frame.image.clone(),
+        frame.width,
+        frame.height,
+        ts,
+        frame.ms,
+    );
 }
 
-async fn run_screen_capture(app: &AppHandle, append: bool) -> Result<(), String> {
+/// Spawn the streaming vision request for an already-published capture.
+/// Callers must have cancelled the previous generation and announced `vision:started`.
+fn start_vision(app: &AppHandle, jpeg: Vec<u8>) {
     let state = app.state::<AppState>();
-    let guard = state.screen_lock.lock().await;
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    state.set_vision_cancel(Some(cancel_tx));
+    let generation = state.vision_generation.clone();
+    let my_gen = generation.load(Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = vision::solve(
+            &app,
+            &jpeg,
+            vision::DEFAULT_VISION_QUESTION,
+            cancel_rx,
+            generation,
+            my_gen,
+        )
+        .await
+        {
+            tracing::warn!("Screen Assist vision request failed: {err}");
+        }
+    });
+}
 
-    let already_screen = state.overlay_mode() == OverlayMode::Screen;
-    if append && already_screen && state.screen_page_count() >= MAX_SCREEN_PAGES {
-        return Err(format!(
-            "Screen Assist keeps up to {MAX_SCREEN_PAGES} pages. Press Reset to start a new set."
-        ));
+/// Capture & Solve: capture the primary display and stream a fresh answer.
+pub async fn capture_and_solve_impl(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if state.overlay_mode() != OverlayMode::Screen {
+        enter_screen_mode_locked(app, true)?;
     }
-    let entered_here = !already_screen;
-    if entered_here {
-        // Enter hidden; the overlay appears once the capture is ready.
-        enter_screen_mode_locked(app, false)?;
-    }
+    let quality = state.config_snapshot().screen.jpeg_quality;
 
-    // A new Solve/Add page supersedes any answer still streaming while the
-    // capture is being prepared; `qa::start` begins the new answer afterwards.
-    state.cancel_qa_tasks();
-    state.qa_reset_output();
+    state.cancel_vision_tasks();
+    state.vision_begin();
+    events::emit_vision_started(app);
 
-    // Keep the overlay out of its own capture frame.
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.hide();
-    }
-    tokio::time::sleep(OVERLAY_SETTLE).await;
-
-    let language = state.config_snapshot().screen.ocr_language;
-    let page = match capture_page(&language).await {
-        Ok(page) => page,
+    let frame = match capture_vision_frame(app, quality).await {
+        Ok(frame) => frame,
         Err(err) => {
             let message = err.to_string();
-            if entered_here {
-                let _ = exit_screen_mode_locked(app);
-            } else {
-                show_screen_overlay(app);
-            }
-            // Emit after any rollback events so the error is the final answer state.
-            state.qa_complete("", "", Some(&message));
-            events::emit_qa_complete(app, "", "", Some(&message));
-            return Ok(());
+            state.vision_complete("", "", Some(&message));
+            events::emit_vision_complete(app, "", "", Some(&message));
+            return Err(message);
         }
     };
 
-    let max_chars = state.config_snapshot().screen.ocr_buffer_max_chars.max(1);
-    let (pages, latest_capture, ocr_text) = if append {
-        let mut pages = state.screen_pages_snapshot();
-        if pages.len() >= MAX_SCREEN_PAGES {
-            let message = format!(
-                "Screen Assist keeps up to {MAX_SCREEN_PAGES} pages. Press Reset to start a new set."
-            );
-            show_screen_overlay(app);
-            state.qa_complete("", "", Some(&message));
-            events::emit_qa_complete(app, "", "", Some(&message));
-            return Ok(());
-        }
-        let merged = merge_ocr_text(&state.ocr_buffer_snapshot(), &page.capture.text, max_chars);
-        let capture = page.capture.clone();
-        pages.push(page);
-        (pages, capture, merged)
-    } else {
-        let merged = merge_ocr_text("", &page.capture.text, max_chars);
-        let capture = page.capture.clone();
-        (vec![page], capture, merged)
-    };
-
-    state.set_screen_pages(pages.clone());
-    state.set_ocr_buffer(ocr_text.clone());
-    events::emit_ocr_result(
-        app,
-        Some(latest_capture.clone()),
-        pages.len(),
-        &ocr_text,
-        &latest_capture.words,
-    );
-    show_screen_overlay(app);
-
-    let cfg = state.config_snapshot();
-    let coding = state.screen_coding();
-    drop(guard);
-    qa::start(app, cfg, pages, ocr_text, coding);
+    publish_capture(app, &frame);
+    start_vision(app, frame.jpeg);
     Ok(())
 }
 
-/// Capture the screen, recognize its text, and stream a fresh answer.
-#[tauri::command]
-pub async fn ocr_and_solve(app: AppHandle, append_ocr: bool) -> Result<(), String> {
-    run_screen_capture(&app, append_ocr).await
+/// Capture Frame: refresh the captured frame without calling the vision model.
+pub async fn capture_frame_impl(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if state.overlay_mode() != OverlayMode::Screen {
+        enter_screen_mode_locked(app, true)?;
+    }
+    let quality = state.config_snapshot().screen.jpeg_quality;
+    let frame = capture_vision_frame(app, quality)
+        .await
+        .map_err(|err| err.to_string())?;
+    publish_capture(app, &frame);
+    Ok(())
 }
 
-/// Hotkey/tray entry point: single-shot capture + solve.
-pub async fn screen_solve_impl(app: &AppHandle) -> Result<(), String> {
-    run_screen_capture(app, false).await
+/// One periodic loop pass: capture, dedupe by dhash, and solve when the screen changed.
+async fn screen_loop_tick(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if state.overlay_mode() != OverlayMode::Screen {
+        return Ok(());
+    }
+    if state.vision_output_snapshot().streaming {
+        return Ok(());
+    }
+    let cfg = state.config_snapshot();
+    let frame = capture_vision_frame(app, cfg.screen.jpeg_quality)
+        .await
+        .map_err(|err| err.to_string())?;
+    let changed = match state.screen_hash_snapshot() {
+        Some(previous) => capture::hamming(previous, frame.hash) > cfg.screen.dedupe_threshold,
+        None => true,
+    };
+    if !changed {
+        return Ok(());
+    }
+
+    state.cancel_vision_tasks();
+    state.vision_begin();
+    events::emit_vision_started(app);
+    publish_capture(app, &frame);
+    start_vision(app, frame.jpeg);
+    Ok(())
 }
 
-/// Hotkey/tray entry point: capture and append a page to the current answer context.
-pub async fn screen_add_page_impl(app: &AppHandle) -> Result<(), String> {
-    run_screen_capture(app, true).await
+/// Start the periodic capture/dedupe/solve loop while Screen Assist is open.
+pub async fn screen_loop_start_impl(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state.overlay_mode() != OverlayMode::Screen {
+        return Err("Open Screen Assist before starting the screen loop.".to_string());
+    }
+    if state.screen_loop_active() {
+        return Ok(());
+    }
+
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    state.set_screen_loop_stop(Some(stop_tx));
+    let my_gen = state
+        .screen_loop_generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    state.set_screen_loop_active(true);
+    events::emit_screen_loop(app, true);
+
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let fps = app
+            .state::<AppState>()
+            .config_snapshot()
+            .screen
+            .capture_fps
+            .clamp(0.5, 4.0);
+        let period = Duration::from_millis((1000.0 / fps).round() as u64);
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = ticker.tick() => {
+                    if app.state::<AppState>().overlay_mode() != OverlayMode::Screen {
+                        break;
+                    }
+                    if let Err(err) = screen_loop_tick(&app).await {
+                        tracing::warn!("Screen Assist loop capture failed: {err}");
+                    }
+                }
+            }
+        }
+        let state = app.state::<AppState>();
+        if state.screen_loop_generation.load(Ordering::SeqCst) == my_gen {
+            state.set_screen_loop_active(false);
+            state.set_screen_loop_stop(None);
+            events::emit_screen_loop(&app, false);
+        }
+    });
+    Ok(())
 }
 
-#[tauri::command]
-pub async fn screen_solve(app: AppHandle) -> Result<(), String> {
-    screen_solve_impl(&app).await
+/// Stop the periodic screen loop.
+pub async fn screen_loop_stop_impl(app: &AppHandle) -> Result<(), String> {
+    app.state::<AppState>().stop_screen_loop();
+    events::emit_screen_loop(app, false);
+    Ok(())
 }
 
-#[tauri::command]
-pub async fn screen_add_page(app: AppHandle) -> Result<(), String> {
-    screen_add_page_impl(&app).await
+/// Toggle the periodic screen loop (hotkey L).
+pub async fn screen_loop_toggle_impl(app: &AppHandle) -> Result<bool, String> {
+    if app.state::<AppState>().screen_loop_active() {
+        screen_loop_stop_impl(app).await?;
+        Ok(false)
+    } else {
+        screen_loop_start_impl(app).await?;
+        Ok(true)
+    }
 }
 
-#[tauri::command]
-pub fn get_ocr_text(state: State<'_, AppState>) -> String {
-    state.ocr_buffer_snapshot()
-}
-
-async fn reset_screen_state(app: &AppHandle) -> Result<(), String> {
+/// Clear the captured frame, answer, and screen loop.
+pub async fn screen_reset_impl(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _guard = state.screen_lock.lock().await;
     state.reset_screen_session();
@@ -771,22 +853,59 @@ async fn reset_screen_state(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Reset the captured pages, OCR buffer, Coding mode, and pending answer.
+#[tauri::command]
+pub async fn capture_and_solve(app: AppHandle) -> Result<(), String> {
+    capture_and_solve_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn capture_frame_only(app: AppHandle) -> Result<(), String> {
+    capture_frame_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn start_screen_loop(app: AppHandle) -> Result<(), String> {
+    screen_loop_start_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn stop_screen_loop(app: AppHandle) -> Result<(), String> {
+    screen_loop_stop_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn toggle_screen_loop(app: AppHandle) -> Result<bool, String> {
+    screen_loop_toggle_impl(&app).await
+}
+
+/// Make the Screen Assist overlay click-through (`true`) or interactive (`false`).
+#[tauri::command]
+pub fn set_click_through(app: AppHandle, click_through: bool) {
+    pipeline::apply_overlay_interactive(&app, !click_through);
+}
+
+/// Enable the answer card drag handle (keeps the overlay interactive while dragging).
+#[tauri::command]
+pub fn enable_drag_handle(app: AppHandle) {
+    app.state::<AppState>().set_drag_handle_enabled(true);
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_ignore_cursor_events(false);
+    }
+}
+
+/// Finish a drag handle interaction and restore the saved click-through state.
+#[tauri::command]
+pub fn disable_drag_handle(app: AppHandle) {
+    let state = app.state::<AppState>();
+    state.set_drag_handle_enabled(false);
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_ignore_cursor_events(!state.is_interactive());
+    }
+}
+
 #[tauri::command]
 pub async fn screen_reset(app: AppHandle) -> Result<(), String> {
-    reset_screen_state(&app).await
-}
-
-/// Clear the accumulated OCR text and captured pages (Reset button).
-#[tauri::command]
-pub async fn clear_ocr_buffer(app: AppHandle) -> Result<(), String> {
-    reset_screen_state(&app).await
-}
-
-#[tauri::command]
-pub fn set_screen_coding(state: State<'_, AppState>, coding: bool) -> bool {
-    state.set_screen_coding(coding);
-    coding
+    screen_reset_impl(&app).await
 }
 
 #[tauri::command]

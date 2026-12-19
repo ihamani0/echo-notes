@@ -1,17 +1,14 @@
 import { create } from "zustand";
 import type {
   AppConfig,
-  CaptureDto,
-  OcrResultPayload,
-  OcrWord,
+  CaptureFramePayload,
   OverlayMode,
-  QaCompletePayload,
-  QaStartedPayload,
   ScreenSnapshot,
   SessionSnapshot,
   SessionStatus,
   SessionStoppedPayload,
   TranscriptLine,
+  VisionCompletePayload,
 } from "./types";
 
 export type ToastKind = "error" | "success" | "info";
@@ -36,7 +33,6 @@ interface HydratePayload {
   interactive: boolean;
   overlayMode: OverlayMode;
   screen: ScreenSnapshot;
-  ocrText: string;
 }
 
 type SessionEvent =
@@ -51,31 +47,29 @@ type SessionEvent =
 
 type ScreenEvent =
   | { type: "mode"; mode: OverlayMode }
-  | { type: "ocrResult"; payload: OcrResultPayload }
-  | { type: "qaStarted"; payload: QaStartedPayload }
-  | { type: "qaChunk"; text: string }
-  | { type: "qaComplete"; payload: QaCompletePayload }
-  | { type: "capture"; dto: CaptureDto; elapsedMs: number };
+  | { type: "capture"; payload: CaptureFramePayload }
+  | { type: "visionStarted" }
+  | { type: "visionChunk"; text: string }
+  | { type: "visionComplete"; payload: VisionCompletePayload }
+  | { type: "loop"; active: boolean }
+  | { type: "reset" };
 
 export interface AppScreenState {
   overlayMode: OverlayMode;
-  coding: boolean;
-  /** `data:image/png;base64,...` for the frame behind the overlay. */
+  /** `data:image/jpeg;base64,...` for the most recent capture preview. */
   lastCapture: string | null;
   captureWidth: number;
   captureHeight: number;
-  ocrText: string;
-  ocrPages: number;
-  ocrWords: OcrWord[];
   cursor: CursorPosition;
-  qaText: string;
-  qaHeadline: string;
-  qaDetail: string;
-  qaStreaming: boolean;
-  qaError: string | null;
-  qaStartedAtMs: number | null;
-  qaLastMs: number | null;
+  visionText: string;
+  visionHeadline: string;
+  visionDetail: string;
+  visionStreaming: boolean;
+  visionError: string | null;
+  visionStartedAtMs: number | null;
+  visionLastMs: number | null;
   captureLastMs: number | null;
+  loopActive: boolean;
 }
 
 export interface AppStore extends AppScreenState {
@@ -109,12 +103,11 @@ export interface AppStore extends AppScreenState {
   applyExported: (path: string) => void;
   clearNotesError: () => void;
   applyOverlayMode: (mode: OverlayMode) => void;
-  applyOcrResult: (payload: OcrResultPayload) => void;
-  applyQaStarted: (pageCount: number, coding: boolean) => void;
-  applyQaChunk: (text: string) => void;
-  applyQaComplete: (payload: QaCompletePayload) => void;
-  applyCapture: (dto: CaptureDto, elapsedMs: number) => void;
-  applyScreenCoding: (coding: boolean) => void;
+  applyCaptureFrame: (payload: CaptureFramePayload) => void;
+  applyVisionStarted: () => void;
+  applyVisionChunk: (text: string) => void;
+  applyVisionComplete: (payload: VisionCompletePayload) => void;
+  applyScreenLoop: (active: boolean) => void;
   resetScreenSession: () => void;
   setCursor: (cursor: CursorPosition) => void;
   pushToast: (kind: ToastKind, message: string) => void;
@@ -274,22 +267,19 @@ function defaultCursor(): CursorPosition {
 function hiddenScreenState(overlayMode: OverlayMode, cursor: CursorPosition): AppScreenState {
   return {
     overlayMode,
-    coding: false,
     lastCapture: null,
     captureWidth: 0,
     captureHeight: 0,
-    ocrText: "",
-    ocrPages: 0,
-    ocrWords: [],
     cursor,
-    qaText: "",
-    qaHeadline: "",
-    qaDetail: "",
-    qaStreaming: false,
-    qaError: null,
-    qaStartedAtMs: null,
-    qaLastMs: null,
+    visionText: "",
+    visionHeadline: "",
+    visionDetail: "",
+    visionStreaming: false,
+    visionError: null,
+    visionStartedAtMs: null,
+    visionLastMs: null,
     captureLastMs: null,
+    loopActive: false,
   };
 }
 
@@ -297,34 +287,26 @@ function initialScreenState(): AppScreenState {
   return hiddenScreenState("notes", defaultCursor());
 }
 
-function cloneWords(words: OcrWord[] | null | undefined): OcrWord[] {
-  return (words ?? []).map((word) => ({ ...word }));
-}
-
 function screenStateFromSnapshot(
   snapshot: ScreenSnapshot,
   overlayMode: OverlayMode,
-  ocrText: string,
 ): AppScreenState {
   const capture = snapshot.capture;
   return {
     overlayMode,
-    coding: snapshot.coding,
     lastCapture: capture?.image ?? null,
     captureWidth: capture?.width ?? 0,
     captureHeight: capture?.height ?? 0,
-    ocrText: ocrText ?? capture?.text ?? "",
-    ocrPages: snapshot.pageCount,
-    ocrWords: cloneWords(capture?.words),
     cursor: defaultCursor(),
-    qaText: snapshot.qaText,
-    qaHeadline: snapshot.qaHeadline,
-    qaDetail: snapshot.qaDetail,
-    qaStreaming: snapshot.qaStreaming,
-    qaError: snapshot.qaError,
-    qaStartedAtMs: snapshot.qaStreaming ? Date.now() : null,
-    qaLastMs: null,
+    visionText: snapshot.visionChunk,
+    visionHeadline: snapshot.visionHeadline,
+    visionDetail: snapshot.visionDetail,
+    visionStreaming: snapshot.visionStreaming,
+    visionError: snapshot.visionError,
+    visionStartedAtMs: snapshot.visionStreaming ? Date.now() : null,
+    visionLastMs: null,
     captureLastMs: null,
+    loopActive: snapshot.loopActive,
   };
 }
 
@@ -332,85 +314,71 @@ function reduceScreenEvent(state: AppScreenState, event: ScreenEvent): AppScreen
   switch (event.type) {
     case "mode": {
       if (event.mode === state.overlayMode) return state;
-      // Both entering and leaving Screen Assist reset its pages, answer, and
-      // Coding state on the backend; mirror that immediately.
+      // Both entering and leaving Screen Assist reset its capture, answer, and
+      // screen loop on the backend; mirror that immediately.
       return hiddenScreenState(event.mode, state.cursor);
     }
-    case "ocrResult": {
-      const { capture, pageCount, text, words } = event.payload;
-      const latestWords = capture?.words?.length ? capture.words : words;
+    case "capture": {
+      const { image, width, height, ms } = event.payload;
       return {
         ...state,
-        lastCapture: capture?.image ?? null,
-        captureWidth: capture?.width ?? 0,
-        captureHeight: capture?.height ?? 0,
-        ocrText: text ?? "",
-        ocrPages: pageCount,
-        ocrWords: capture ? cloneWords(latestWords) : [],
+        lastCapture: image,
+        captureWidth: width,
+        captureHeight: height,
+        captureLastMs: Math.max(0, ms),
       };
     }
-    case "qaStarted": {
+    case "visionStarted": {
       return {
         ...state,
-        qaStreaming: true,
-        qaText: "",
-        qaHeadline: "",
-        qaDetail: "",
-        qaError: null,
-        qaStartedAtMs: Date.now(),
-        qaLastMs: null,
-        coding: event.payload.coding,
-        ocrPages: event.payload.pageCount,
+        visionStreaming: true,
+        visionText: "",
+        visionHeadline: "",
+        visionDetail: "",
+        visionError: null,
+        visionStartedAtMs: Date.now(),
+        visionLastMs: null,
       };
     }
-    case "qaChunk": {
+    case "visionChunk": {
       if (!event.text) return state;
-      return { ...state, qaStreaming: true, qaText: state.qaText + event.text };
+      return { ...state, visionStreaming: true, visionText: state.visionText + event.text };
     }
-    case "qaComplete": {
+    case "visionComplete": {
       const { headline, detail, error } = event.payload;
       const isClear = !headline && !detail && !error;
       if (isClear) {
         return {
           ...state,
-          qaStreaming: false,
-          qaText: "",
-          qaHeadline: "",
-          qaDetail: "",
-          qaError: null,
-          qaStartedAtMs: null,
-          qaLastMs: null,
+          visionStreaming: false,
+          visionText: "",
+          visionHeadline: "",
+          visionDetail: "",
+          visionError: null,
+          visionStartedAtMs: null,
+          visionLastMs: null,
         };
       }
       const elapsed = error
         ? null
-        : state.qaStartedAtMs != null
-          ? Math.max(0, Date.now() - state.qaStartedAtMs)
-          : state.qaLastMs;
+        : state.visionStartedAtMs != null
+          ? Math.max(0, Date.now() - state.visionStartedAtMs)
+          : state.visionLastMs;
       return {
         ...state,
-        qaStreaming: false,
-        qaText: error ? "" : state.qaText,
-        qaHeadline: headline,
-        qaDetail: detail,
-        qaError: error,
-        qaStartedAtMs: null,
-        qaLastMs: elapsed,
+        visionStreaming: false,
+        visionText: error ? "" : state.visionText,
+        visionHeadline: headline,
+        visionDetail: detail,
+        visionError: error,
+        visionStartedAtMs: null,
+        visionLastMs: elapsed,
       };
     }
-    case "capture": {
-      const { dto, elapsedMs } = event;
-      const image = dto.pngBase64.startsWith("data:")
-        ? dto.pngBase64
-        : `data:image/png;base64,${dto.pngBase64}`;
-      return {
-        ...state,
-        lastCapture: image,
-        captureWidth: dto.width,
-        captureHeight: dto.height,
-        captureLastMs: Math.max(0, elapsedMs),
-      };
-    }
+    case "loop":
+      return { ...state, loopActive: event.active };
+    case "reset":
+      return hiddenScreenState(state.overlayMode, state.cursor);
   }
 }
 
@@ -463,11 +431,11 @@ export const useAppStore = create<AppStore>((set, get) => {
   return {
     ...initialState,
 
-    hydrate: ({ config, status, snapshot, interactive, overlayMode, screen, ocrText }) => {
+    hydrate: ({ config, status, snapshot, interactive, overlayMode, screen }) => {
       const current = get();
       const merged = mergePendingEvents(snapshot);
       const mergedScreen = mergePendingScreenEvents(
-        screenStateFromSnapshot(screen, overlayMode, ocrText),
+        screenStateFromSnapshot(screen, overlayMode),
       );
       const keepStatus = liveStatus;
       const keepConfig = liveConfig;
@@ -530,15 +498,12 @@ export const useAppStore = create<AppStore>((set, get) => {
     clearNotesError: () => set({ notesError: null }),
 
     applyOverlayMode: (mode) => dispatchScreen({ type: "mode", mode }),
-    applyOcrResult: (payload) => dispatchScreen({ type: "ocrResult", payload }),
-    applyQaStarted: (pageCount, coding) =>
-      dispatchScreen({ type: "qaStarted", payload: { pageCount, coding } }),
-    applyQaChunk: (text) => dispatchScreen({ type: "qaChunk", text }),
-    applyQaComplete: (payload) => dispatchScreen({ type: "qaComplete", payload }),
-    applyCapture: (dto, elapsedMs) => dispatchScreen({ type: "capture", dto, elapsedMs }),
-    applyScreenCoding: (coding) => set({ coding }),
-    resetScreenSession: () =>
-      set((state) => hiddenScreenState(state.overlayMode, state.cursor)),
+    applyCaptureFrame: (payload) => dispatchScreen({ type: "capture", payload }),
+    applyVisionStarted: () => dispatchScreen({ type: "visionStarted" }),
+    applyVisionChunk: (text) => dispatchScreen({ type: "visionChunk", text }),
+    applyVisionComplete: (payload) => dispatchScreen({ type: "visionComplete", payload }),
+    applyScreenLoop: (active) => dispatchScreen({ type: "loop", active }),
+    resetScreenSession: () => dispatchScreen({ type: "reset" }),
     setCursor: (cursor) => set({ cursor }),
 
     pushToast: (kind, message) => {

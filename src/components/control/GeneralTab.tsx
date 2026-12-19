@@ -59,7 +59,7 @@ export function GeneralTab({ draft, update }: GeneralTabProps) {
               label="OpenAI API key"
               htmlFor="openai-key"
               action={<KeyStateBadge configured={draft.openaiApiKey.trim().length > 0} />}
-              hint="Used only when you generate notes. Leave it empty to record and keep transcripts without notes."
+              hint="Used for notes generation and Screen Assist answers. Leave it empty to record and keep transcripts without notes."
             >
               <PasswordInput
                 id="openai-key"
