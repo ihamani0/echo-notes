@@ -41,6 +41,25 @@
         "visible": false,
         "focus": false,
         "visibleOnAllWorkspaces": true
+      },
+      {
+        "label": "screen-overlay",
+        "title": "Screen Assist",
+        "url": "index.html?window=screen",
+        "width": 360,
+        "height": 220,
+        "minWidth": 240,
+        "minHeight": 140,
+        "resizable": false,
+        "center": false,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": false,
+        "focus": false,
+        "visibleOnAllWorkspaces": true
       }
     ],
     "security": {

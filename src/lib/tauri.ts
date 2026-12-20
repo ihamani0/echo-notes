@@ -1,16 +1,19 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-export type WindowLabel = "control" | "overlay";
+export type WindowLabel = "control" | "overlay" | "screen-overlay";
 
-/** Which of the two Tauri webviews this document is running inside. */
+/** Which of the three Tauri webviews this document is running inside. */
 export function windowLabel(): WindowLabel {
   try {
-    return getCurrentWindow().label === "overlay" ? "overlay" : "control";
+    const label = getCurrentWindow().label;
+    if (label === "overlay" || label === "screen-overlay") return label;
+    return "control";
   } catch {
     // Only reachable when the page is opened in a plain browser during development.
-    return new URLSearchParams(window.location.search).get("window") === "overlay"
-      ? "overlay"
-      : "control";
+    const param = new URLSearchParams(window.location.search).get("window");
+    if (param === "overlay") return "overlay";
+    if (param === "screen") return "screen-overlay";
+    return "control";
   }
 }
 

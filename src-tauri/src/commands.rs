@@ -5,11 +5,12 @@ use crate::capture;
 use crate::config::{self, AppConfig, AppInfo};
 use crate::error::AppError;
 use crate::events;
+use crate::hover;
 use crate::llm;
 use crate::pipeline::{self, PipelineCommand};
 use crate::session;
 use crate::state::{
-    AppState, OverlayMode, SavedOverlay, ScreenCapture, ScreenSnapshot, SessionPhase,
+    AppState, OverlayMode, SavedOverlay, ScreenBounds, ScreenSnapshot, SessionPhase,
     SessionSnapshot, SessionStatus,
 };
 use crate::vision;
@@ -21,8 +22,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State};
 use tokio::sync::oneshot;
-
-const OVERLAY_SETTLE: Duration = Duration::from_millis(140);
 
 async fn pipeline_request(
     app: &AppHandle,
@@ -137,6 +136,15 @@ pub fn save_config(
         if let Err(err) = win32::apply_capture_protection(&overlay, next.capture_protection) {
             tracing::warn!("{err}");
         }
+    }
+    if let Some(screen_overlay) = app.get_webview_window("screen-overlay") {
+        let _ = win32::set_noactivate(&screen_overlay);
+        if let Err(err) = win32::apply_capture_protection(&screen_overlay, true) {
+            tracing::warn!("{err}");
+        }
+    }
+    if state.trim_screen_pages(next.screen.pages_max as usize) {
+        emit_pages(&app);
     }
 
     events::emit_config_updated(&app, &next);
@@ -361,10 +369,18 @@ pub async fn quit_app(app: AppHandle) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Screen Assist: primary-display capture, streaming vision answers, and loop
+// Screen Assist: primary-display capture, Pages, streaming vision answers, and loop
 // ---------------------------------------------------------------------------
 
-/// Full-resolution PNG returned by `capture_screen` (used by Test capture).
+const SCREEN_OVERLAY_WIDTH: u32 = 360;
+const SCREEN_OVERLAY_HEIGHT: u32 = 220;
+const SCREEN_OVERLAY_MARGIN: i32 = 24;
+const SCREEN_OVERLAY_TOP: i32 = 96;
+const PAGE_THUMB_EDGE: u32 = 160;
+const PAGE_THUMB_QUALITY: u8 = 60;
+const CAPTURE_THUMB_EDGE: u32 = 32;
+
+/// Full-resolution PNG returned by `capture_screen` and `capture_frame_only` (used by Test capture).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureDto {
@@ -374,20 +390,48 @@ pub struct CaptureDto {
     pub ts: String,
 }
 
-fn show_screen_overlay(app: &AppHandle) {
-    let cfg = app.state::<AppState>().config_snapshot();
-    pipeline::show_overlay(app, &cfg);
+fn screen_overlay_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    app.get_webview_window("screen-overlay")
+        .ok_or_else(|| "The Screen Assist window is not available.".to_string())
+}
+
+fn emit_pages(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    events::emit_pages_updated(
+        app,
+        state.screen_pages_count(),
+        &state.screen_page_thumbs_snapshot(),
+    );
 }
 
 fn emit_screen_reset(app: &AppHandle) {
     events::emit_screen_reset(app);
     events::emit_screen_loop(app, false);
-    events::emit_vision_complete(app, "", "", None);
+    events::emit_vision_complete(app, "", "", "", None);
+    events::emit_capture_frame(app, None);
+    emit_pages(app);
 }
 
-/// Resize the overlay to the primary monitor's physical bounds and enter Screen
-/// Assist. The notes overlay geometry, visibility, and interactivity are saved
-/// first so exiting restores them exactly.
+/// Show the compact Screen Assist card in its click-through resting state, then
+/// re-evaluate hover so the card becomes interactive when the cursor is over it.
+pub(crate) fn show_screen_overlay(app: &AppHandle) {
+    let Ok(window) = screen_overlay_window(app) else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let _ = window.set_ignore_cursor_events(true);
+    let _ = window.set_always_on_top(true);
+    let _ = win32::set_noactivate(&window);
+    let _ = win32::apply_capture_protection(&window, true);
+    let _ = window.show();
+    state.set_hover_inside(false);
+    events::emit_hover_state(app, false);
+    hover::sync_rect_from_window(app);
+    hover::refresh(app);
+}
+
+/// Enter Screen Assist: save the notes overlay geometry, hide it, and reveal the
+/// compact `screen-overlay` card on the primary display.
 fn enter_screen_mode_locked(app: &AppHandle, show: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.overlay_mode() == OverlayMode::Screen {
@@ -400,6 +444,7 @@ fn enter_screen_mode_locked(app: &AppHandle, show: bool) -> Result<(), String> {
     let overlay = app
         .get_webview_window("overlay")
         .ok_or_else(|| "The overlay window is not available.".to_string())?;
+    let screen = screen_overlay_window(app)?;
     let saved_position = overlay
         .outer_position()
         .unwrap_or(PhysicalPosition::new(0, 0));
@@ -416,75 +461,94 @@ fn enter_screen_mode_locked(app: &AppHandle, show: bool) -> Result<(), String> {
         visible: saved_visible,
     };
 
-    let monitor = overlay
+    let monitor = screen
         .primary_monitor()
         .ok()
         .flatten()
-        .or_else(|| overlay.current_monitor().ok().flatten())
+        .or_else(|| overlay.primary_monitor().ok().flatten())
+        .or_else(|| screen.current_monitor().ok().flatten())
         .ok_or_else(|| "Could not find the primary display for Screen Assist.".to_string())?;
-    let monitor_position = monitor.position().clone();
-    let monitor_size = monitor.size().clone();
+    let monitor_position = *monitor.position();
+    let monitor_size = *monitor.size();
     if monitor_size.width == 0 || monitor_size.height == 0 {
         return Err("Could not determine the primary display size for Screen Assist.".to_string());
     }
 
-    // Hide while resizing to avoid a visible jump, and restore the notes geometry
-    // if the window cannot take the full-display bounds.
-    let _ = overlay.hide();
-    let geometry = (|| -> Result<(), String> {
-        overlay
-            .set_size(PhysicalSize::new(monitor_size.width, monitor_size.height))
-            .map_err(|err| format!("Could not resize the overlay for Screen Assist: {err}"))?;
-        overlay
-            .set_position(PhysicalPosition::new(monitor_position.x, monitor_position.y))
-            .map_err(|err| format!("Could not position the overlay for Screen Assist: {err}"))?;
-        Ok(())
-    })();
-    if let Err(err) = geometry {
-        let _ = overlay.set_size(PhysicalSize::new(
-            saved_size.width.max(1),
-            saved_size.height.max(1),
-        ));
-        let _ = overlay.set_position(PhysicalPosition::new(saved_position.x, saved_position.y));
-        if saved_visible {
-            let _ = overlay.show();
-        }
-        return Err(err);
-    }
+    let bounds = state.screen_bounds_snapshot().unwrap_or(ScreenBounds {
+        x: monitor_position.x + monitor_size.width as i32 - SCREEN_OVERLAY_WIDTH as i32
+            - SCREEN_OVERLAY_MARGIN,
+        y: monitor_position.y + SCREEN_OVERLAY_TOP,
+        width: SCREEN_OVERLAY_WIDTH,
+        height: SCREEN_OVERLAY_HEIGHT,
+    });
+    let width = bounds.width.clamp(240, 800);
+    let height = bounds.height.clamp(140, 800);
+    // Keep the card inside the primary monitor if the saved bounds are stale.
+    let max_x = monitor_position.x + monitor_size.width as i32 - width as i32;
+    let max_y = monitor_position.y + monitor_size.height as i32 - height as i32;
+    let x = bounds.x.clamp(monitor_position.x, max_x.max(monitor_position.x));
+    let y = bounds.y.clamp(monitor_position.y, max_y.max(monitor_position.y));
+
+    // Position the hidden card before switching modes so a geometry failure
+    // leaves the notes overlay untouched.
+    screen
+        .set_size(PhysicalSize::new(width, height))
+        .map_err(|err| format!("Could not size the Screen Assist card: {err}"))?;
+    screen
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|err| format!("Could not position the Screen Assist card: {err}"))?;
 
     state.reset_screen_session();
     state.store_saved_overlay(saved);
-    state.set_interactive_flag(true);
     state.set_overlay_mode(OverlayMode::Screen);
-    let _ = overlay.set_ignore_cursor_events(false);
-    let _ = overlay.set_always_on_top(true);
-    let cfg = state.config_snapshot();
-    if let Err(err) = win32::apply_capture_protection(&overlay, cfg.capture_protection) {
-        tracing::warn!("{err}");
-    }
-    if show {
-        show_screen_overlay(app);
-    }
 
+    let _ = overlay.hide();
+    let _ = screen.set_always_on_top(true);
+    let _ = win32::set_noactivate(&screen);
+    let _ = win32::apply_capture_protection(&screen, true);
+    let _ = screen.set_ignore_cursor_events(true);
+
+    win32::spawn_mouse_tracker(app);
     events::emit_overlay_mode(app, OverlayMode::Screen);
     emit_screen_reset(app);
+    if show {
+        show_screen_overlay(app);
+    } else {
+        hover::sync_rect_from_window(app);
+    }
     Ok(())
 }
 
-/// Leave Screen Assist: cancel pending answers, stop the loop, and restore the
-/// saved notes overlay bounds, click-through behavior, and visibility.
+/// Leave Screen Assist: cancel pending answers, stop the loop and hover hook,
+/// hide the compact card, and restore the notes overlay exactly as it was.
 fn exit_screen_mode_locked(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.overlay_mode() != OverlayMode::Screen {
         return Ok(());
     }
 
+    if let Ok(screen) = screen_overlay_window(app) {
+        if let (Ok(position), Ok(size)) = (screen.outer_position(), screen.outer_size()) {
+            state.set_screen_bounds(Some(ScreenBounds {
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+            }));
+        }
+    }
+
+    win32::stop_mouse_tracker();
     state.reset_screen_session();
     let saved = state.take_saved_overlay();
     let cfg = state.config_snapshot();
     // Switch mode first so interaction updates target the notes overlay again.
     state.set_overlay_mode(OverlayMode::Notes);
 
+    if let Ok(screen) = screen_overlay_window(app) {
+        let _ = screen.set_ignore_cursor_events(true);
+        let _ = screen.hide();
+    }
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.hide();
         if let Some(saved) = saved {
@@ -497,6 +561,7 @@ fn exit_screen_mode_locked(app: &AppHandle) -> Result<(), String> {
                 tracing::warn!("Could not restore the overlay position: {err}");
             }
             let _ = overlay.set_always_on_top(true);
+            let _ = win32::set_noactivate(&overlay);
             if let Err(err) = win32::apply_capture_protection(&overlay, cfg.capture_protection) {
                 tracing::warn!("{err}");
             }
@@ -505,6 +570,7 @@ fn exit_screen_mode_locked(app: &AppHandle) -> Result<(), String> {
                 let _ = overlay.show();
             }
         } else {
+            let _ = win32::set_noactivate(&overlay);
             if let Err(err) = win32::apply_capture_protection(&overlay, cfg.capture_protection) {
                 tracing::warn!("{err}");
             }
@@ -512,6 +578,7 @@ fn exit_screen_mode_locked(app: &AppHandle) -> Result<(), String> {
         }
     }
 
+    events::emit_hover_state(app, false);
     emit_screen_reset(app);
     events::emit_overlay_mode(app, OverlayMode::Notes);
     Ok(())
@@ -574,6 +641,46 @@ pub async fn exit_screen_assist(app: AppHandle) -> Result<(), String> {
     screen_exit_impl(&app).await
 }
 
+#[tauri::command]
+pub async fn exit_screen_mode(app: AppHandle) -> Result<(), String> {
+    screen_exit_impl(&app).await
+}
+
+/// Move and resize the compact Screen Assist card, remembering the bounds for
+/// the next time Screen Assist opens.
+#[tauri::command]
+pub async fn set_screen_overlay_bounds(
+    app: AppHandle,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if state.overlay_mode() != OverlayMode::Screen {
+        return Err("Open Screen Assist before moving the card.".to_string());
+    }
+    let window = screen_overlay_window(&app)?;
+    let width = width.clamp(240, 800);
+    let height = height.clamp(140, 800);
+    window
+        .set_size(PhysicalSize::new(width, height))
+        .map_err(|err| format!("Could not resize the Screen Assist card: {err}"))?;
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|err| format!("Could not position the Screen Assist card: {err}"))?;
+    state.set_screen_bounds(Some(ScreenBounds {
+        x,
+        y,
+        width,
+        height,
+    }));
+    hover::sync_rect_from_window(&app);
+    hover::refresh(&app);
+    Ok(())
+}
+
 /// Capture the primary display as a full-resolution PNG (Test capture).
 #[tauri::command]
 pub async fn capture_screen(app: AppHandle) -> Result<CaptureDto, String> {
@@ -596,111 +703,97 @@ pub async fn capture_screen(app: AppHandle) -> Result<CaptureDto, String> {
 
 struct VisionFrame {
     jpeg: Vec<u8>,
-    image: String,
+    /// 32×32 PNG data URL for the card header.
+    thumb: String,
+    /// Small JPEG data URL for the Pages popover.
+    page_thumb: String,
     width: u32,
     height: u32,
     hash: u64,
-    ms: u64,
+    png: Option<Vec<u8>>,
 }
 
 /// Capture the primary display and encode the JPEG sent to the vision model.
-/// The overlay is hidden briefly when capture protection is off so it never
-/// appears in its own frame.
-async fn capture_vision_frame(app: &AppHandle, quality: u8) -> Result<VisionFrame, AppError> {
-    let started = std::time::Instant::now();
-    let capture_protection = app
-        .state::<AppState>()
-        .config_snapshot()
-        .capture_protection;
-    let hide_overlay = !capture_protection;
-    if hide_overlay {
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            let _ = overlay.hide();
-        }
-        tokio::time::sleep(OVERLAY_SETTLE).await;
-    }
-
-    let outcome = tokio::task::spawn_blocking(move || -> Result<VisionFrame, AppError> {
+/// The compact card excludes itself from capture (WDA_EXCLUDEFROMCAPTURE), and
+/// the notes overlay is hidden while Screen Assist is open, so no window is
+/// hidden or shown around a capture.
+async fn capture_vision_frame(quality: u8, want_png: bool) -> Result<VisionFrame, AppError> {
+    tokio::task::spawn_blocking(move || -> Result<VisionFrame, AppError> {
         let frame = capture::capture_primary()?;
         let jpeg = frame.vision_jpeg(capture::VISION_MAX_EDGE, quality)?;
-        let image = capture::jpeg_data_url(&jpeg);
+        let thumb = frame.thumbnail_png_data_url(CAPTURE_THUMB_EDGE)?;
+        let page_thumb = frame.thumbnail_jpeg_data_url(PAGE_THUMB_EDGE, PAGE_THUMB_QUALITY)?;
         let hash = capture::dhash(&frame);
+        let png = if want_png {
+            Some(capture::encode_png(&frame)?)
+        } else {
+            None
+        };
         Ok(VisionFrame {
             jpeg,
-            image,
+            thumb,
+            page_thumb,
             width: frame.width,
             height: frame.height,
             hash,
-            ms: 0,
+            png,
         })
     })
-    .await;
-    let outcome = match outcome {
-        Ok(inner) => inner,
-        Err(err) => Err(AppError::message(format!(
+    .await
+    .map_err(|err| {
+        AppError::message(format!(
             "The screen capture task stopped unexpectedly: {err}"
-        ))),
-    };
-
-    // Always bring the overlay back, even when capture or encoding fails.
-    if hide_overlay {
-        show_screen_overlay(app);
-    }
-
-    outcome.map(|frame| VisionFrame {
-        ms: started.elapsed().as_millis() as u64,
-        ..frame
-    })
+        ))
+    })?
 }
 
-/// Store the latest capture, remember its hash, and notify the overlay.
+/// Remember the capture hash, refresh the header thumbnail, and notify the card.
 fn publish_capture(app: &AppHandle, frame: &VisionFrame) {
-    let ts = chrono::Utc::now().to_rfc3339();
-    let capture = ScreenCapture {
-        image: frame.image.clone(),
-        width: frame.width,
-        height: frame.height,
-        captured_at: ts.clone(),
-    };
     let state = app.state::<AppState>();
-    state.set_screen_capture(Some(capture));
     state.set_screen_hash(Some(frame.hash));
-    events::emit_capture_frame(
-        app,
-        frame.image.clone(),
-        frame.width,
-        frame.height,
-        ts,
-        frame.ms,
-    );
+    state.set_capture_thumb(Some(frame.thumb.clone()));
+    events::emit_capture_frame(app, Some(frame.thumb.clone()));
 }
 
-/// Spawn the streaming vision request for an already-published capture.
-/// Callers must have cancelled the previous generation and announced `vision:started`.
-fn start_vision(app: &AppHandle, jpeg: Vec<u8>) {
+/// Append a captured frame to Pages, respecting `pages_max`.
+fn push_captured_page(app: &AppHandle, frame: &VisionFrame) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let max_pages = state.config_snapshot().screen.pages_max as usize;
+    if !state.push_screen_page(frame.jpeg.clone(), frame.page_thumb.clone(), max_pages) {
+        return Err(format!(
+            "Pages are full ({max_pages}/{max_pages}). Remove a page or reset before adding another."
+        ));
+    }
+    emit_pages(app);
+    Ok(())
+}
+
+/// Spawn the streaming vision request for the current Pages set.
+/// Callers must have cancelled the previous generation and announced `vision:started`.
+fn start_vision(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let pages = state.screen_pages_snapshot();
+    if pages.is_empty() {
+        let message = "There are no pages to solve.";
+        state.vision_complete("", "", "", Some(message));
+        events::emit_vision_complete(app, "", "", "", Some(message));
+        return;
+    }
+    let request = vision::VisionRequest::new(pages);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     state.set_vision_cancel(Some(cancel_tx));
     let generation = state.vision_generation.clone();
     let my_gen = generation.load(Ordering::SeqCst);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = vision::solve(
-            &app,
-            &jpeg,
-            vision::DEFAULT_VISION_QUESTION,
-            cancel_rx,
-            generation,
-            my_gen,
-        )
-        .await
-        {
+        if let Err(err) = vision::solve(&app, &request, cancel_rx, generation, my_gen).await {
             tracing::warn!("Screen Assist vision request failed: {err}");
         }
     });
 }
 
-/// Capture & Solve: capture the primary display and stream a fresh answer.
+/// Capture & Solve: clear Pages, capture the primary display as Page 1, and
+/// stream a fresh answer.
 pub async fn capture_and_solve_impl(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _guard = state.screen_lock.lock().await;
@@ -710,51 +803,141 @@ pub async fn capture_and_solve_impl(app: &AppHandle) -> Result<(), String> {
     let quality = state.config_snapshot().screen.jpeg_quality;
 
     state.cancel_vision_tasks();
+    state.clear_screen_pages();
     state.vision_begin();
+    emit_pages(app);
     events::emit_vision_started(app);
 
-    let frame = match capture_vision_frame(app, quality).await {
+    let frame = match capture_vision_frame(quality, false).await {
         Ok(frame) => frame,
         Err(err) => {
             let message = err.to_string();
-            state.vision_complete("", "", Some(&message));
-            events::emit_vision_complete(app, "", "", Some(&message));
+            state.vision_complete("", "", "", Some(&message));
+            events::emit_vision_complete(app, "", "", "", Some(&message));
             return Err(message);
         }
     };
 
     publish_capture(app, &frame);
-    start_vision(app, frame.jpeg);
+    if let Err(err) = push_captured_page(app, &frame) {
+        state.vision_complete("", "", "", Some(&err));
+        events::emit_vision_complete(app, "", "", "", Some(&err));
+        return Err(err);
+    }
+    start_vision(app);
     Ok(())
 }
 
-/// Capture Frame: refresh the captured frame without calling the vision model.
-pub async fn capture_frame_impl(app: &AppHandle) -> Result<(), String> {
+/// Add page: capture the primary display and append it to Pages without
+/// calling the vision model.
+pub async fn add_page_impl(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if state.overlay_mode() != OverlayMode::Screen {
+        enter_screen_mode_locked(app, true)?;
+    }
+    let cfg = state.config_snapshot();
+    let max_pages = cfg.screen.pages_max as usize;
+    if state.screen_pages_count() >= max_pages {
+        return Err(format!(
+            "Pages are full ({max_pages}/{max_pages}). Remove a page or reset before adding another."
+        ));
+    }
+    let frame = capture_vision_frame(cfg.screen.jpeg_quality, false)
+        .await
+        .map_err(|err| err.to_string())?;
+    publish_capture(app, &frame);
+    push_captured_page(app, &frame)?;
+    Ok(())
+}
+
+/// Solve pages: ask the vision model about the Pages currently collected.
+pub async fn solve_pages_impl(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if state.overlay_mode() != OverlayMode::Screen {
+        enter_screen_mode_locked(app, true)?;
+    }
+    if state.screen_pages_count() == 0 {
+        let message =
+            "There are no pages to solve. Capture & solve, or use Add page first.".to_string();
+        state.vision_complete("", "", "", Some(&message));
+        events::emit_vision_complete(app, "", "", "", Some(&message));
+        return Err(message);
+    }
+    state.cancel_vision_tasks();
+    state.vision_begin();
+    events::emit_vision_started(app);
+    start_vision(app);
+    Ok(())
+}
+
+/// Remove one Page from the current set.
+pub async fn remove_page_impl(app: &AppHandle, index: usize) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    if !state.remove_screen_page(index) {
+        return Err("That page is no longer available.".to_string());
+    }
+    emit_pages(app);
+    if state.screen_pages_count() == 0 {
+        state.cancel_vision_tasks();
+        state.vision_reset_output();
+        events::emit_vision_complete(app, "", "", "", None);
+    }
+    Ok(())
+}
+
+/// Clear Pages and the current answer while keeping the screen loop state.
+pub async fn reset_pages_impl(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state.screen_lock.lock().await;
+    state.cancel_vision_tasks();
+    state.clear_screen_pages();
+    state.set_capture_thumb(None);
+    state.clear_screen_hash();
+    state.vision_reset_output();
+    events::emit_capture_frame(app, None);
+    events::emit_vision_complete(app, "", "", "", None);
+    emit_pages(app);
+    Ok(())
+}
+
+/// Capture frame only: refresh the capture preview without adding a Page or
+/// calling the vision model. Returns the full-resolution PNG for Test capture.
+pub async fn capture_frame_impl(app: &AppHandle) -> Result<CaptureDto, String> {
     let state = app.state::<AppState>();
     let _guard = state.screen_lock.lock().await;
     if state.overlay_mode() != OverlayMode::Screen {
         enter_screen_mode_locked(app, true)?;
     }
     let quality = state.config_snapshot().screen.jpeg_quality;
-    let frame = capture_vision_frame(app, quality)
+    let frame = capture_vision_frame(quality, true)
         .await
         .map_err(|err| err.to_string())?;
     publish_capture(app, &frame);
-    Ok(())
+    let png = frame.png.unwrap_or_default();
+    Ok(CaptureDto {
+        png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+        width: frame.width,
+        height: frame.height,
+        ts: chrono::Utc::now().to_rfc3339(),
+    })
 }
 
-/// One periodic loop pass: capture, dedupe by dhash, and solve when the screen changed.
-async fn screen_loop_tick(app: &AppHandle) -> Result<(), String> {
+/// One periodic loop pass: capture, dedupe by dhash, refresh the capture preview
+/// when the screen changed, and solve the new frame when `auto_solve` is on.
+async fn screen_loop_tick(app: &AppHandle, auto_solve: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _guard = state.screen_lock.lock().await;
     if state.overlay_mode() != OverlayMode::Screen {
         return Ok(());
     }
-    if state.vision_output_snapshot().streaming {
+    if auto_solve && state.vision_output_snapshot().streaming {
         return Ok(());
     }
     let cfg = state.config_snapshot();
-    let frame = capture_vision_frame(app, cfg.screen.jpeg_quality)
+    let frame = capture_vision_frame(cfg.screen.jpeg_quality, false)
         .await
         .map_err(|err| err.to_string())?;
     let changed = match state.screen_hash_snapshot() {
@@ -765,16 +948,33 @@ async fn screen_loop_tick(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    state.cancel_vision_tasks();
-    state.vision_begin();
-    events::emit_vision_started(app);
     publish_capture(app, &frame);
-    start_vision(app, frame.jpeg);
+    if !auto_solve {
+        return Ok(());
+    }
+
+    state.cancel_vision_tasks();
+    state.clear_screen_pages();
+    state.vision_begin();
+    emit_pages(app);
+    events::emit_vision_started(app);
+    if let Err(err) = push_captured_page(app, &frame) {
+        state.vision_complete("", "", "", Some(&err));
+        events::emit_vision_complete(app, "", "", "", Some(&err));
+        return Err(err);
+    }
+    start_vision(app);
     Ok(())
 }
 
-/// Start the periodic capture/dedupe/solve loop while Screen Assist is open.
-pub async fn screen_loop_start_impl(app: &AppHandle) -> Result<(), String> {
+/// Start the periodic capture/dedupe loop while Screen Assist is open.
+/// `fps` defaults to the configured capture rate; `auto_solve` defaults to the
+/// configured Auto-solve setting.
+pub async fn screen_loop_start_impl(
+    app: &AppHandle,
+    fps: Option<f64>,
+    auto_solve: Option<bool>,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.overlay_mode() != OverlayMode::Screen {
         return Err("Open Screen Assist before starting the screen loop.".to_string());
@@ -782,6 +982,15 @@ pub async fn screen_loop_start_impl(app: &AppHandle) -> Result<(), String> {
     if state.screen_loop_active() {
         return Ok(());
     }
+
+    let cfg = state.config_snapshot();
+    let requested_fps = fps.unwrap_or(cfg.screen.capture_fps);
+    let fps = if requested_fps.is_finite() {
+        requested_fps.clamp(0.5, 4.0)
+    } else {
+        cfg.screen.capture_fps.clamp(0.5, 4.0)
+    };
+    let auto_solve = auto_solve.unwrap_or(cfg.screen.auto_solve);
 
     let (stop_tx, mut stop_rx) = oneshot::channel();
     state.set_screen_loop_stop(Some(stop_tx));
@@ -794,12 +1003,6 @@ pub async fn screen_loop_start_impl(app: &AppHandle) -> Result<(), String> {
 
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let fps = app
-            .state::<AppState>()
-            .config_snapshot()
-            .screen
-            .capture_fps
-            .clamp(0.5, 4.0);
         let period = Duration::from_millis((1000.0 / fps).round() as u64);
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -810,7 +1013,7 @@ pub async fn screen_loop_start_impl(app: &AppHandle) -> Result<(), String> {
                     if app.state::<AppState>().overlay_mode() != OverlayMode::Screen {
                         break;
                     }
-                    if let Err(err) = screen_loop_tick(&app).await {
+                    if let Err(err) = screen_loop_tick(&app, auto_solve).await {
                         tracing::warn!("Screen Assist loop capture failed: {err}");
                     }
                 }
@@ -839,12 +1042,12 @@ pub async fn screen_loop_toggle_impl(app: &AppHandle) -> Result<bool, String> {
         screen_loop_stop_impl(app).await?;
         Ok(false)
     } else {
-        screen_loop_start_impl(app).await?;
+        screen_loop_start_impl(app, None, None).await?;
         Ok(true)
     }
 }
 
-/// Clear the captured frame, answer, and screen loop.
+/// Clear Pages, the capture preview, the answer, and the screen loop.
 pub async fn screen_reset_impl(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _guard = state.screen_lock.lock().await;
@@ -859,13 +1062,37 @@ pub async fn capture_and_solve(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn capture_frame_only(app: AppHandle) -> Result<(), String> {
+pub async fn capture_frame_only(app: AppHandle) -> Result<CaptureDto, String> {
     capture_frame_impl(&app).await
 }
 
 #[tauri::command]
-pub async fn start_screen_loop(app: AppHandle) -> Result<(), String> {
-    screen_loop_start_impl(&app).await
+pub async fn add_page(app: AppHandle) -> Result<(), String> {
+    add_page_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn solve_pages(app: AppHandle) -> Result<(), String> {
+    solve_pages_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn reset_pages(app: AppHandle) -> Result<(), String> {
+    reset_pages_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn remove_page(app: AppHandle, index: usize) -> Result<(), String> {
+    remove_page_impl(&app, index).await
+}
+
+#[tauri::command]
+pub async fn start_screen_loop(
+    app: AppHandle,
+    fps: Option<f64>,
+    auto_solve: Option<bool>,
+) -> Result<(), String> {
+    screen_loop_start_impl(&app, fps, auto_solve).await
 }
 
 #[tauri::command]
@@ -876,31 +1103,6 @@ pub async fn stop_screen_loop(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn toggle_screen_loop(app: AppHandle) -> Result<bool, String> {
     screen_loop_toggle_impl(&app).await
-}
-
-/// Make the Screen Assist overlay click-through (`true`) or interactive (`false`).
-#[tauri::command]
-pub fn set_click_through(app: AppHandle, click_through: bool) {
-    pipeline::apply_overlay_interactive(&app, !click_through);
-}
-
-/// Enable the answer card drag handle (keeps the overlay interactive while dragging).
-#[tauri::command]
-pub fn enable_drag_handle(app: AppHandle) {
-    app.state::<AppState>().set_drag_handle_enabled(true);
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.set_ignore_cursor_events(false);
-    }
-}
-
-/// Finish a drag handle interaction and restore the saved click-through state.
-#[tauri::command]
-pub fn disable_drag_handle(app: AppHandle) {
-    let state = app.state::<AppState>();
-    state.set_drag_handle_enabled(false);
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.set_ignore_cursor_events(!state.is_interactive());
-    }
 }
 
 #[tauri::command]

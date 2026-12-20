@@ -2,9 +2,12 @@
 
 export interface ScreenConfig {
   captureHotkey: string;
-  frameHotkey: string;
+  addPageHotkey: string;
+  solveHotkey: string;
   modeHotkey: string;
   loopHotkey: string;
+  pagesMax: number;
+  autoSolve: boolean;
   captureFps: number;
   visionModel: string;
   visionDetail: string;
@@ -12,7 +15,6 @@ export interface ScreenConfig {
   dedupeThreshold: number;
   maxTokens: number;
   visionPrompt: string;
-  showDragHandle: boolean;
 }
 
 export interface AppConfig {
@@ -31,14 +33,6 @@ export interface AppConfig {
 
 export type OverlayMode = "notes" | "screen";
 
-export interface ScreenCapture {
-  /** `data:image/jpeg;base64,...` frame behind the answer card. */
-  image: string;
-  width: number;
-  height: number;
-  capturedAt: string;
-}
-
 export interface CaptureDto {
   pngBase64: string;
   width: number;
@@ -46,23 +40,25 @@ export interface CaptureDto {
   ts: string;
 }
 
+/** The latest capture preview (32×32 PNG data URL), or `null` when cleared. */
 export interface CaptureFramePayload {
-  image: string;
-  width: number;
-  height: number;
-  ts: string;
-  ms: number;
+  image: string | null;
 }
 
 export interface VisionCompletePayload {
   headline: string;
   detail: string;
+  fullText: string;
   error: string | null;
 }
 
-export interface CursorPosPayload {
-  x: number;
-  y: number;
+export interface PagesUpdatedPayload {
+  count: number;
+  thumbs: string[];
+}
+
+export interface HoverStatePayload {
+  inside: boolean;
 }
 
 export interface ScreenLoopPayload {
@@ -71,9 +67,12 @@ export interface ScreenLoopPayload {
 
 export interface ScreenSnapshot {
   mode: OverlayMode;
-  capture: ScreenCapture | null;
+  pagesCount: number;
+  pageThumbs: string[];
+  captureThumb: string | null;
   visionStreaming: boolean;
   visionChunk: string;
+  visionFullText: string;
   visionHeadline: string;
   visionDetail: string;
   visionError: string | null;
@@ -158,11 +157,17 @@ export interface AppInfo {
 export const DEFAULT_MODEL = "gpt-4o-mini";
 export const DEFAULT_SHORTCUT = "CommandOrControl+Shift+E";
 export const DEFAULT_SCREEN_CAPTURE_HOTKEY = "CommandOrControl+Shift+Q";
-export const DEFAULT_SCREEN_FRAME_HOTKEY = "CommandOrControl+Shift+W";
+export const DEFAULT_SCREEN_ADD_PAGE_HOTKEY = "CommandOrControl+Shift+A";
+export const DEFAULT_SCREEN_SOLVE_HOTKEY = "CommandOrControl+Shift+S";
 export const DEFAULT_SCREEN_MODE_HOTKEY = "CommandOrControl+Shift+1";
 export const DEFAULT_SCREEN_LOOP_HOTKEY = "CommandOrControl+Shift+L";
+export const DEFAULT_PAGES_MAX = 6;
+export const PAGES_MAX_LIMIT = 10;
 export const DEFAULT_CAPTURE_FPS = 1.0;
+export const DEFAULT_AUTO_SOLVE = true;
 export const DEFAULT_VISION_MODEL = "gpt-4o-mini";
+/** Vision models cycled by the Model button on the compact card. */
+export const VISION_MODEL_CYCLE = ["gpt-4o-mini", "gpt-4o", "gpt-4o-mini-2024-07-18"];
 export const DEFAULT_VISION_DETAIL = "low";
 export const DEFAULT_JPEG_QUALITY = 70;
 export const DEFAULT_DEDUPE_THRESHOLD = 6;

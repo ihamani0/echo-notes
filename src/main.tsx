@@ -9,10 +9,15 @@ import App from "./App";
 import { windowLabel } from "./lib/tauri";
 
 // Set the window marker before the first paint so the control window never
-// flashes transparent and the overlay never flashes an opaque background.
+// flashes transparent and the overlays never flash an opaque background.
 const label = windowLabel();
 document.documentElement.dataset.window = label;
-document.title = label === "overlay" ? "Echo Notes Overlay" : "Echo Notes";
+document.title =
+  label === "overlay"
+    ? "Echo Notes Overlay"
+    : label === "screen-overlay"
+      ? "Screen Assist"
+      : "Echo Notes";
 
 const container = document.getElementById("root");
 if (!container) throw new Error("Root element #root is missing from index.html");

@@ -7,14 +7,17 @@ import {
   DEFAULT_CAPTURE_FPS,
   DEFAULT_DEDUPE_THRESHOLD,
   DEFAULT_JPEG_QUALITY,
+  DEFAULT_PAGES_MAX,
+  DEFAULT_SCREEN_ADD_PAGE_HOTKEY,
   DEFAULT_SCREEN_CAPTURE_HOTKEY,
-  DEFAULT_SCREEN_FRAME_HOTKEY,
   DEFAULT_SCREEN_LOOP_HOTKEY,
   DEFAULT_SCREEN_MODE_HOTKEY,
+  DEFAULT_SCREEN_SOLVE_HOTKEY,
   DEFAULT_VISION_DETAIL,
   DEFAULT_VISION_MAX_TOKENS,
   DEFAULT_VISION_MODEL,
   DEFAULT_VISION_PROMPT,
+  PAGES_MAX_LIMIT,
   type AppConfig,
   type ScreenConfig,
 } from "../../types";
@@ -120,7 +123,7 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
       <div className="space-y-3.5">
         <Panel
           title="Screen Assist"
-          description="Capture the primary display as JPEG and send it to an OpenAI multimodal model. Answers stream into a cursor-following card inside a full-screen overlay."
+          description="Capture the primary display as JPEG and send it to an OpenAI multimodal model. Answers stream into a compact floating card that stays click-through until you hover over it."
         >
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -173,22 +176,32 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
               <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
               <span>
                 Captures the primary display on Windows 10/11, scales it to at most 1600 px on the
-                long edge, and encodes it as a JPEG before sending it to OpenAI.
+                long edge, and encodes it as a JPEG before sending it to OpenAI. Captures are never
+                shown full-screen.
               </span>
             </li>
             <li className="flex gap-2.5">
               <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
               <span>
-                The answer appears in a non-clickable card that follows the cursor. Use the card's
-                drag handle to pin it somewhere else; double-click the handle to make it follow the
-                cursor again.
+                The compact card stays click-through and becomes interactive only while the cursor
+                is over it. Drag the card by its header to move it; its position is remembered
+                between sessions.
+              </span>
+            </li>
+            <li className="flex gap-2.5">
+              <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
+              <span>
+                Add page captures another screen and appends it to Pages, up to the Pages limit.
+                Solve pages sends every collected Page to the model together. Capture &amp; solve
+                clears Pages first.
               </span>
             </li>
             <li className="flex gap-2.5">
               <span className="mt-[7px] h-1 w-1 shrink-0 rounded-full bg-indigo-300/80" />
               <span>
                 The screen loop captures on a timer, compares a 64-bit difference hash with the
-                previous frame, and only asks the vision model when the screen changes.
+                previous frame, and only asks the vision model when the screen changes and
+                Auto-solve is on.
               </span>
             </li>
           </ul>
@@ -200,8 +213,8 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
         >
           <div className="space-y-4">
             <Field
-              label="Capture & solve"
-              hint={`Captures the primary display and streams a fresh answer. Defaults to ${prettyShortcut(DEFAULT_SCREEN_CAPTURE_HOTKEY)}.`}
+              label="Capture &amp; solve"
+              hint={`Clears Pages, captures the primary display, and streams a fresh answer. Defaults to ${prettyShortcut(DEFAULT_SCREEN_CAPTURE_HOTKEY)}.`}
             >
               <ShortcutRecorder
                 value={draft.screen.captureHotkey}
@@ -211,19 +224,30 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
               />
             </Field>
             <Field
-              label="Capture frame"
-              hint={`Captures the primary display without calling the vision model. Defaults to ${prettyShortcut(DEFAULT_SCREEN_FRAME_HOTKEY)}.`}
+              label="Add page"
+              hint={`Captures the primary display and appends it to Pages without calling the vision model. Defaults to ${prettyShortcut(DEFAULT_SCREEN_ADD_PAGE_HOTKEY)}.`}
             >
               <ShortcutRecorder
-                value={draft.screen.frameHotkey}
-                onChange={(frameHotkey) => updateScreen({ frameHotkey })}
-                defaultValue={DEFAULT_SCREEN_FRAME_HOTKEY}
-                label="capture frame shortcut"
+                value={draft.screen.addPageHotkey}
+                onChange={(addPageHotkey) => updateScreen({ addPageHotkey })}
+                defaultValue={DEFAULT_SCREEN_ADD_PAGE_HOTKEY}
+                label="add page shortcut"
+              />
+            </Field>
+            <Field
+              label="Solve pages"
+              hint={`Sends the Pages currently collected to the vision model together. Defaults to ${prettyShortcut(DEFAULT_SCREEN_SOLVE_HOTKEY)}.`}
+            >
+              <ShortcutRecorder
+                value={draft.screen.solveHotkey}
+                onChange={(solveHotkey) => updateScreen({ solveHotkey })}
+                defaultValue={DEFAULT_SCREEN_SOLVE_HOTKEY}
+                label="solve pages shortcut"
               />
             </Field>
             <Field
               label="Toggle Screen Assist"
-              hint={`Switches between the Screen Assist overlay and the notes overlay. Defaults to ${prettyShortcut(DEFAULT_SCREEN_MODE_HOTKEY)}.`}
+              hint={`Switches between the Screen Assist card and the notes overlay. Defaults to ${prettyShortcut(DEFAULT_SCREEN_MODE_HOTKEY)}.`}
             >
               <ShortcutRecorder
                 value={draft.screen.modeHotkey}
@@ -248,9 +272,44 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
 
         <Panel
           title="Capture"
-          description="Control the JPEG sent to OpenAI and how the screen loop detects changes."
+          description="Control the Pages limit, the JPEG sent to OpenAI, and how the screen loop detects changes."
         >
           <div className="space-y-4">
+            <Field
+              label="Pages limit"
+              htmlFor="screen-pages-max"
+              hint={`Maximum number of Pages kept in one request, from 1 to ${PAGES_MAX_LIMIT}. Defaults to ${DEFAULT_PAGES_MAX}; out-of-range values are adjusted when you save.`}
+            >
+              <TextInput
+                id="screen-pages-max"
+                name="screen-pages-max"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={PAGES_MAX_LIMIT}
+                step={1}
+                value={draft.screen.pagesMax}
+                onChange={(event) => {
+                  const next = event.target.valueAsNumber;
+                  if (Number.isFinite(next)) updateScreen({ pagesMax: Math.round(next) });
+                }}
+                onBlur={() =>
+                  updateScreen({
+                    pagesMax: clampInt(draft.screen.pagesMax, 1, PAGES_MAX_LIMIT, DEFAULT_PAGES_MAX),
+                  })
+                }
+                className="max-w-[220px] tabular-nums"
+              />
+            </Field>
+
+            <ToggleRow
+              title="Auto-solve in the screen loop"
+              description="When on, the screen loop asks the vision model about each changed frame. When off, it only captures and updates the header thumbnail."
+              checked={draft.screen.autoSolve}
+              onChange={(autoSolve) => updateScreen({ autoSolve })}
+              icon={<Icon name="refresh" className="h-3.5 w-3.5" />}
+            />
+
             <Field
               label="Capture rate"
               htmlFor="screen-fps"
@@ -345,20 +404,12 @@ export function ScreenTab({ draft, update }: ScreenTabProps) {
                 className="max-w-[220px] tabular-nums"
               />
             </Field>
-
-            <ToggleRow
-              title="Show drag handle"
-              description="Adds a 24×24 handle to the answer card so it can be pinned instead of following the cursor."
-              checked={draft.screen.showDragHandle}
-              onChange={(showDragHandle) => updateScreen({ showDragHandle })}
-              icon={<Icon name="layers" className="h-3.5 w-3.5" />}
-            />
           </div>
         </Panel>
 
         <Panel
           title="Vision"
-          description="OpenAI reads each captured JPEG and streams a two-line answer. Uses the OpenAI API key from the General tab."
+          description="OpenAI reads each captured Page and streams an answer. Uses the OpenAI API key from the General tab."
           action={
             !promptIsDefault ? (
               <Button

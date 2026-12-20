@@ -65,14 +65,33 @@ impl OverlayMode {
     }
 }
 
-/// A captured frame shown to the overlay. The image is a JPEG data URL.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScreenCapture {
-    pub image: String,
+/// Screen-overlay rectangle in physical screen coordinates, used for hover detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenOverlayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl ScreenOverlayRect {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.width > 0
+            && self.height > 0
+            && x >= self.x
+            && x < self.x + self.width
+            && y >= self.y
+            && y < self.y + self.height
+    }
+}
+
+/// Saved screen-overlay geometry, kept across mode switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenBounds {
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub captured_at: String,
 }
 
 /// Overlay geometry and notes-mode interactivity saved when Screen Assist opens.
@@ -91,6 +110,7 @@ pub struct SavedOverlay {
 pub struct VisionOutput {
     pub streaming: bool,
     pub text: String,
+    pub full_text: String,
     pub headline: String,
     pub detail: String,
     pub error: Option<String>,
@@ -100,9 +120,12 @@ pub struct VisionOutput {
 #[serde(rename_all = "camelCase")]
 pub struct ScreenSnapshot {
     pub mode: OverlayMode,
-    pub capture: Option<ScreenCapture>,
+    pub pages_count: usize,
+    pub page_thumbs: Vec<String>,
+    pub capture_thumb: Option<String>,
     pub vision_streaming: bool,
     pub vision_chunk: String,
+    pub vision_full_text: String,
     pub vision_headline: String,
     pub vision_detail: String,
     pub vision_error: Option<String>,
@@ -129,8 +152,18 @@ pub struct AppState {
     pub screen_lock: tokio::sync::Mutex<()>,
     pub overlay_mode: Mutex<OverlayMode>,
     pub saved_overlay: Mutex<Option<SavedOverlay>>,
-    /// The latest frame shown behind the answer card.
-    pub screen_capture: RwLock<Option<ScreenCapture>>,
+    /// Screen-overlay geometry remembered across Screen Assist sessions.
+    pub screen_bounds: Mutex<Option<ScreenBounds>>,
+    /// Screen-overlay rectangle in physical coordinates for hover detection.
+    pub screen_overlay_rect: Mutex<ScreenOverlayRect>,
+    /// Whether the cursor is currently hovering the screen-overlay card.
+    pub hover_inside: AtomicBool,
+    /// JPEG bytes for each accumulated Page, sent to the vision model together.
+    pub screen_pages: Mutex<Vec<Vec<u8>>>,
+    /// Small image data URLs matching `screen_pages` for the Pages popover.
+    pub screen_page_thumbs: Mutex<Vec<String>>,
+    /// 32×32 PNG data URL of the most recent capture, shown in the card header.
+    pub capture_thumb: Mutex<Option<String>>,
     /// Difference hash of the latest captured frame, used by the screen loop.
     pub screen_hash: Mutex<Option<u64>>,
     /// Incremented whenever a vision answer is restarted/cancelled; stale tasks check it.
@@ -140,7 +173,6 @@ pub struct AppState {
     pub screen_loop_active: AtomicBool,
     pub screen_loop_stop: Mutex<Option<oneshot::Sender<()>>>,
     pub screen_loop_generation: AtomicU64,
-    pub drag_handle_enabled: AtomicBool,
 }
 
 impl AppState {
@@ -163,7 +195,12 @@ impl AppState {
             screen_lock: tokio::sync::Mutex::new(()),
             overlay_mode: Mutex::new(OverlayMode::Notes),
             saved_overlay: Mutex::new(None),
-            screen_capture: RwLock::new(None),
+            screen_bounds: Mutex::new(None),
+            screen_overlay_rect: Mutex::new(ScreenOverlayRect::default()),
+            hover_inside: AtomicBool::new(false),
+            screen_pages: Mutex::new(Vec::new()),
+            screen_page_thumbs: Mutex::new(Vec::new()),
+            capture_thumb: Mutex::new(None),
             screen_hash: Mutex::new(None),
             vision_generation: Arc::new(AtomicU64::new(0)),
             vision_cancel: Mutex::new(None),
@@ -171,7 +208,6 @@ impl AppState {
             screen_loop_active: AtomicBool::new(false),
             screen_loop_stop: Mutex::new(None),
             screen_loop_generation: AtomicU64::new(0),
-            drag_handle_enabled: AtomicBool::new(false),
         }
     }
 
@@ -265,13 +301,128 @@ impl AppState {
         }
     }
 
-    pub fn screen_capture_snapshot(&self) -> Option<ScreenCapture> {
-        self.screen_capture.read().ok().and_then(|guard| guard.clone())
+    pub fn screen_overlay_rect_snapshot(&self) -> ScreenOverlayRect {
+        self.screen_overlay_rect
+            .lock()
+            .map(|rect| *rect)
+            .unwrap_or_default()
     }
 
-    pub fn set_screen_capture(&self, capture: Option<ScreenCapture>) {
-        if let Ok(mut guard) = self.screen_capture.write() {
-            *guard = capture;
+    pub fn set_screen_overlay_rect(&self, rect: ScreenOverlayRect) {
+        if let Ok(mut guard) = self.screen_overlay_rect.lock() {
+            *guard = rect;
+        }
+    }
+
+    pub fn hover_inside(&self) -> bool {
+        self.hover_inside.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hover_inside(&self, inside: bool) {
+        self.hover_inside.store(inside, Ordering::SeqCst);
+    }
+
+    pub fn screen_bounds_snapshot(&self) -> Option<ScreenBounds> {
+        self.screen_bounds.lock().ok().and_then(|guard| *guard)
+    }
+
+    pub fn set_screen_bounds(&self, bounds: Option<ScreenBounds>) {
+        if let Ok(mut guard) = self.screen_bounds.lock() {
+            *guard = bounds;
+        }
+    }
+
+    pub fn screen_pages_snapshot(&self) -> Vec<Vec<u8>> {
+        self.screen_pages
+            .lock()
+            .map(|pages| pages.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn screen_pages_count(&self) -> usize {
+        self.screen_pages
+            .lock()
+            .map(|pages| pages.len())
+            .unwrap_or(0)
+    }
+
+    pub fn screen_page_thumbs_snapshot(&self) -> Vec<String> {
+        self.screen_page_thumbs
+            .lock()
+            .map(|thumbs| thumbs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Append a Page unless the cap has been reached. Returns false when full.
+    pub fn push_screen_page(&self, jpeg: Vec<u8>, thumb: String, max_pages: usize) -> bool {
+        let max_pages = max_pages.max(1);
+        if let (Ok(mut pages), Ok(mut thumbs)) =
+            (self.screen_pages.lock(), self.screen_page_thumbs.lock())
+        {
+            if pages.len() >= max_pages {
+                return false;
+            }
+            pages.push(jpeg);
+            thumbs.push(thumb);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove the Page at `index`. Returns true when a page was removed.
+    pub fn remove_screen_page(&self, index: usize) -> bool {
+        if let (Ok(mut pages), Ok(mut thumbs)) =
+            (self.screen_pages.lock(), self.screen_page_thumbs.lock())
+        {
+            if index >= pages.len() {
+                return false;
+            }
+            pages.remove(index);
+            if index < thumbs.len() {
+                thumbs.remove(index);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_screen_pages(&self) {
+        if let Ok(mut pages) = self.screen_pages.lock() {
+            pages.clear();
+        }
+        if let Ok(mut thumbs) = self.screen_page_thumbs.lock() {
+            thumbs.clear();
+        }
+    }
+
+    /// Drop the newest Pages when the configured cap shrinks. Returns true when pages were removed.
+    pub fn trim_screen_pages(&self, max_pages: usize) -> bool {
+        let max_pages = max_pages.max(1);
+        let mut changed = false;
+        if let Ok(mut pages) = self.screen_pages.lock() {
+            if pages.len() > max_pages {
+                pages.truncate(max_pages);
+                changed = true;
+            }
+        }
+        if let Ok(mut thumbs) = self.screen_page_thumbs.lock() {
+            if thumbs.len() > max_pages {
+                thumbs.truncate(max_pages);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn capture_thumb_snapshot(&self) -> Option<String> {
+        self.capture_thumb.lock().ok().and_then(|thumb| thumb.clone())
+    }
+
+    pub fn set_capture_thumb(&self, thumb: Option<String>) {
+        if let Ok(mut guard) = self.capture_thumb.lock() {
+            *guard = thumb;
         }
     }
 
@@ -311,11 +462,18 @@ impl AppState {
         }
     }
 
-    pub fn vision_complete(&self, headline: &str, detail: &str, error: Option<&str>) {
+    pub fn vision_complete(
+        &self,
+        headline: &str,
+        detail: &str,
+        full_text: &str,
+        error: Option<&str>,
+    ) {
         if let Ok(mut output) = self.vision_output.write() {
             *output = VisionOutput {
                 streaming: false,
                 text: String::new(),
+                full_text: full_text.to_string(),
                 headline: headline.to_string(),
                 detail: detail.to_string(),
                 error: error.map(str::to_string),
@@ -370,31 +528,27 @@ impl AppState {
         }
     }
 
-    pub fn drag_handle_enabled(&self) -> bool {
-        self.drag_handle_enabled.load(Ordering::SeqCst)
-    }
-
-    pub fn set_drag_handle_enabled(&self, enabled: bool) {
-        self.drag_handle_enabled.store(enabled, Ordering::SeqCst);
-    }
-
-    /// Clear the captured frame, pending answer, and screen loop for a fresh session.
+    /// Clear the Pages, capture thumbnail, pending answer, and screen loop for a fresh session.
     pub fn reset_screen_session(&self) {
         self.cancel_vision_tasks();
         self.stop_screen_loop();
-        self.set_screen_capture(None);
+        self.clear_screen_pages();
+        self.set_capture_thumb(None);
         self.clear_screen_hash();
         self.vision_reset_output();
-        self.set_drag_handle_enabled(false);
+        self.set_hover_inside(false);
     }
 
     pub fn screen_snapshot(&self) -> ScreenSnapshot {
         let vision = self.vision_output_snapshot();
         ScreenSnapshot {
             mode: self.overlay_mode(),
-            capture: self.screen_capture_snapshot(),
+            pages_count: self.screen_pages_count(),
+            page_thumbs: self.screen_page_thumbs_snapshot(),
+            capture_thumb: self.capture_thumb_snapshot(),
             vision_streaming: vision.streaming,
             vision_chunk: vision.text,
+            vision_full_text: vision.full_text,
             vision_headline: vision.headline,
             vision_detail: vision.detail,
             vision_error: vision.error,

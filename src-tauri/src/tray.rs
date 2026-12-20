@@ -18,7 +18,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .separator()
         .text("screen-assist", "Screen Assist")
         .text("screen-capture", "Capture & Solve")
-        .text("screen-frame", "Capture Frame")
+        .text("screen-add-page", "Add Page")
+        .text("screen-solve-pages", "Solve Pages")
         .text("screen-loop", "Toggle Screen Loop")
         .separator()
         .text("quit", "Quit Echo Notes")
@@ -55,11 +56,20 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                     }
                 });
             }
-            "screen-frame" => {
+            "screen-add-page" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(err) = commands::capture_frame_impl(&app).await {
-                        tracing::warn!("Capture Frame failed: {err}");
+                    if let Err(err) = commands::add_page_impl(&app).await {
+                        tracing::warn!("Add Page failed: {err}");
+                        events::emit_error(&app, &err);
+                    }
+                });
+            }
+            "screen-solve-pages" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = commands::solve_pages_impl(&app).await {
+                        tracing::warn!("Solve Pages failed: {err}");
                         events::emit_error(&app, &err);
                     }
                 });
@@ -113,15 +123,25 @@ fn show_control(app: &AppHandle) {
 }
 
 fn toggle_overlay(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.overlay_mode() == OverlayMode::Screen {
+        // In Screen Assist, toggle the compact card.
+        if let Some(screen) = app.get_webview_window("screen-overlay") {
+            if screen.is_visible().unwrap_or(false) {
+                let _ = screen.hide();
+                let _ = screen.set_ignore_cursor_events(true);
+                state.set_hover_inside(false);
+                events::emit_hover_state(app, false);
+            } else {
+                commands::show_screen_overlay(app);
+            }
+        }
+        return;
+    }
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
-    let cfg = app.state::<AppState>().config_snapshot();
-    if app.state::<AppState>().overlay_mode() == OverlayMode::Screen {
-        // Screen Assist owns the full-display overlay; keep it on screen.
-        pipeline::show_overlay(app, &cfg);
-        return;
-    }
+    let cfg = state.config_snapshot();
     let visible = overlay.is_visible().unwrap_or(false);
     if visible {
         let _ = overlay.hide();

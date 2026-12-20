@@ -1,10 +1,12 @@
 //! Streaming multimodal vision client for Screen Assist.
 //!
-//! Captures are encoded as JPEG and sent to the OpenAI chat-completions API
-//! with `stream: true`. Text deltas are forwarded to the overlay as they
-//! arrive, then split into a short headline and a one-line explanation.
+//! Each Page is a JPEG captured from the primary display and sent to the
+//! OpenAI chat-completions API with `stream: true`. A request contains one
+//! text block followed by one `image_url` block per Page. Text deltas are
+//! forwarded to the card as they arrive, then split into a short headline and
+//! a one-line explanation while keeping the full answer text.
 
-use crate::config::{DEFAULT_VISION_PROMPT, DEFAULT_VISION_DETAIL, DEFAULT_VISION_MAX_TOKENS};
+use crate::config::{DEFAULT_VISION_DETAIL, DEFAULT_VISION_MAX_TOKENS, DEFAULT_VISION_PROMPT};
 use crate::error::AppError;
 use crate::events;
 use crate::llm;
@@ -22,6 +24,10 @@ const MAX_DETAIL_CHARS: usize = 600;
 /// Default user instruction paired with the configurable system prompt.
 pub const DEFAULT_VISION_QUESTION: &str =
     "Answer what this screen is asking. Reply using the required two-line format.";
+
+/// User instruction used when more than one Page is attached.
+pub const DEFAULT_MULTI_PAGE_QUESTION: &str =
+    "Answer what these screens are asking. Reply using the required two-line format.";
 
 /// Configuration snapshot for one vision request.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,8 +65,53 @@ impl VisionConfig {
     }
 }
 
+/// One vision request: the JPEG bytes of every Page plus the user instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionRequest {
+    pub pages: Vec<Vec<u8>>,
+    pub prompt: String,
+}
+
+impl VisionRequest {
+    pub fn new(pages: Vec<Vec<u8>>) -> Self {
+        let prompt = if pages.len() > 1 {
+            DEFAULT_MULTI_PAGE_QUESTION
+        } else {
+            DEFAULT_VISION_QUESTION
+        };
+        Self {
+            pages,
+            prompt: prompt.to_string(),
+        }
+    }
+}
+
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
+}
+
+/// Build the chat-completions request body: system prompt plus one user message
+/// containing a single text block followed by one `image_url` block per Page.
+pub fn build_request_body(vision: &VisionConfig, request: &VisionRequest) -> serde_json::Value {
+    let mut content = Vec::with_capacity(request.pages.len() + 1);
+    content.push(json!({"type": "text", "text": request.prompt}));
+    for page in &request.pages {
+        let base64_image = base64::engine::general_purpose::STANDARD.encode(page);
+        let image_url = format!("data:image/jpeg;base64,{base64_image}");
+        content.push(json!({
+            "type": "image_url",
+            "image_url": {"url": image_url, "detail": vision.detail}
+        }));
+    }
+    json!({
+        "model": vision.model,
+        "stream": true,
+        "max_tokens": vision.max_tokens,
+        "messages": [
+            {"role": "system", "content": vision.prompt},
+            {"role": "user", "content": content}
+        ]
+    })
 }
 
 /// Split the model's two-line reply into headline and detail.
@@ -85,7 +136,12 @@ pub fn split_answer(answer: &str) -> (String, String) {
     }
 }
 
-/// Stream an answer for `image_jpeg` and publish it through Screen Assist events.
+fn complete_with_error(app: &AppHandle, state: &AppState, message: &str) {
+    state.vision_complete("", "", "", Some(message));
+    events::emit_vision_complete(app, "", "", "", Some(message));
+}
+
+/// Stream an answer for `request` and publish it through Screen Assist events.
 ///
 /// `generation` is the shared Screen Assist generation counter. When it no
 /// longer equals `my_gen`, a newer request has superseded this one and the
@@ -93,8 +149,7 @@ pub fn split_answer(answer: &str) -> (String, String) {
 /// capture arrives.
 pub async fn solve(
     app: &AppHandle,
-    image_jpeg: &[u8],
-    prompt: &str,
+    request: &VisionRequest,
     cancel: tokio::sync::oneshot::Receiver<()>,
     generation: Arc<AtomicU64>,
     my_gen: u64,
@@ -104,43 +159,27 @@ pub async fn solve(
     let api_key = cfg.openai_api_key.trim().to_string();
 
     if api_key.is_empty() {
-        let message = "Add an OpenAI API key on the General tab to receive Screen Assist answers.";
-        state.vision_complete("", "", Some(message));
-        events::emit_vision_complete(app, "", "", Some(message));
+        complete_with_error(
+            app,
+            &state,
+            "Add an OpenAI API key on the General tab to receive Screen Assist answers.",
+        );
         return Ok(());
     }
 
-    if image_jpeg.is_empty() {
-        let message = "No image data was captured.";
-        state.vision_complete("", "", Some(message));
-        events::emit_vision_complete(app, "", "", Some(message));
+    if request.pages.is_empty() || request.pages.iter().any(|page| page.is_empty()) {
+        complete_with_error(app, &state, "No image data was captured.");
         return Ok(());
     }
 
     let vision = VisionConfig::from_app(&cfg);
-    let base64_image = base64::engine::general_purpose::STANDARD.encode(image_jpeg);
-    let image_url = format!("data:image/jpeg;base64,{base64_image}");
-
-    let body = json!({
-        "model": vision.model,
-        "stream": true,
-        "max_tokens": vision.max_tokens,
-        "messages": [
-            {"role": "system", "content": vision.prompt},
-            {"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": image_url, "detail": vision.detail}}
-            ]}
-        ]
-    });
+    let body = build_request_body(&vision, request);
 
     let mut stream = match llm::open_chat_stream(&state.http, &api_key, &body).await {
         Ok(stream) => stream,
         Err(err) => {
             if generation.load(Ordering::SeqCst) == my_gen {
-                let message = err.to_string();
-                state.vision_complete("", "", Some(&message));
-                events::emit_vision_complete(app, "", "", Some(&message));
+                complete_with_error(app, &state, &err.to_string());
             }
             return Err(err);
         }
@@ -172,9 +211,7 @@ pub async fn solve(
                     Ok(None) => break,
                     Err(err) => {
                         if generation.load(Ordering::SeqCst) == my_gen {
-                            let message = err.to_string();
-                            state.vision_complete("", "", Some(&message));
-                            events::emit_vision_complete(app, "", "", Some(&message));
+                            complete_with_error(app, &state, &err.to_string());
                         }
                         return Err(err);
                     }
@@ -188,8 +225,9 @@ pub async fn solve(
     }
 
     let (headline, detail) = split_answer(&answer);
-    state.vision_complete(&headline, &detail, None);
-    events::emit_vision_complete(app, &headline, &detail, None);
+    let full_text = answer.trim().to_string();
+    state.vision_complete(&headline, &detail, &full_text, None);
+    events::emit_vision_complete(app, &headline, &detail, &full_text, None);
     Ok(())
 }
 
@@ -237,5 +275,49 @@ mod tests {
         let (headline, detail) = split_answer(&long);
         assert_eq!(headline.chars().count(), MAX_HEADLINE_CHARS);
         assert_eq!(detail.chars().count(), MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn request_body_has_one_text_block_then_one_image_per_page() {
+        let vision = VisionConfig::default();
+        let request = VisionRequest::new(vec![vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(request.prompt, DEFAULT_MULTI_PAGE_QUESTION);
+        let body = build_request_body(&vision, &request);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["model"], vision.model);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], vision.prompt);
+        let content = body["messages"][1]["content"]
+            .as_array()
+            .expect("user content array");
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], request.prompt);
+        let expected_first = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3])
+        );
+        let expected_second = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode([4u8, 5])
+        );
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], expected_first);
+        assert_eq!(content[1]["image_url"]["detail"], vision.detail);
+        assert_eq!(content[2]["type"], "image_url");
+        assert_eq!(content[2]["image_url"]["url"], expected_second);
+    }
+
+    #[test]
+    fn single_page_request_uses_single_page_question() {
+        let request = VisionRequest::new(vec![vec![9, 8, 7]]);
+        assert_eq!(request.prompt, DEFAULT_VISION_QUESTION);
+        let body = build_request_body(&VisionConfig::default(), &request);
+        let content = body["messages"][1]["content"]
+            .as_array()
+            .expect("user content array");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
     }
 }

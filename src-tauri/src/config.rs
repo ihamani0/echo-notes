@@ -6,9 +6,12 @@ use tauri_plugin_store::StoreBuilder;
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_SHORTCUT: &str = "CommandOrControl+Shift+E";
 pub const DEFAULT_SCREEN_CAPTURE_HOTKEY: &str = "CommandOrControl+Shift+Q";
-pub const DEFAULT_SCREEN_FRAME_HOTKEY: &str = "CommandOrControl+Shift+W";
+pub const DEFAULT_SCREEN_ADD_PAGE_HOTKEY: &str = "CommandOrControl+Shift+A";
+pub const DEFAULT_SCREEN_SOLVE_HOTKEY: &str = "CommandOrControl+Shift+S";
 pub const DEFAULT_SCREEN_MODE_HOTKEY: &str = "CommandOrControl+Shift+1";
 pub const DEFAULT_SCREEN_LOOP_HOTKEY: &str = "CommandOrControl+Shift+L";
+pub const DEFAULT_PAGES_MAX: u32 = 6;
+pub const DEFAULT_AUTO_SOLVE: bool = true;
 pub const DEFAULT_VISION_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_VISION_DETAIL: &str = "low";
 pub const DEFAULT_CAPTURE_FPS: f64 = 1.0;
@@ -25,12 +28,19 @@ const STORE_KEY: &str = "config";
 pub struct ScreenConfig {
     /// Global shortcut that captures the screen and streams a fresh answer.
     pub capture_hotkey: String,
-    /// Global shortcut that captures the screen without asking the vision model.
-    pub frame_hotkey: String,
+    /// Global shortcut that adds a capture to the current Pages set without solving.
+    #[serde(alias = "frameHotkey")]
+    pub add_page_hotkey: String,
+    /// Global shortcut that asks the vision model about the current Pages set.
+    pub solve_hotkey: String,
     /// Global shortcut that switches between the notes overlay and Screen Assist.
     pub mode_hotkey: String,
     /// Global shortcut that toggles the periodic capture-and-solve loop.
     pub loop_hotkey: String,
+    /// Maximum number of Pages kept in one Screen Assist request (1 - 10).
+    pub pages_max: u32,
+    /// When true, the screen loop asks the vision model when the frame changes.
+    pub auto_solve: bool,
     /// Captures per second used by the automatic screen loop (0.5 - 4.0).
     pub capture_fps: f64,
     /// OpenAI multimodal model used for Screen Assist answers.
@@ -45,17 +55,18 @@ pub struct ScreenConfig {
     pub max_tokens: u32,
     /// System prompt sent with every vision request.
     pub vision_prompt: String,
-    /// Show the drag handle on the answer card.
-    pub show_drag_handle: bool,
 }
 
 impl Default for ScreenConfig {
     fn default() -> Self {
         Self {
             capture_hotkey: DEFAULT_SCREEN_CAPTURE_HOTKEY.to_string(),
-            frame_hotkey: DEFAULT_SCREEN_FRAME_HOTKEY.to_string(),
+            add_page_hotkey: DEFAULT_SCREEN_ADD_PAGE_HOTKEY.to_string(),
+            solve_hotkey: DEFAULT_SCREEN_SOLVE_HOTKEY.to_string(),
             mode_hotkey: DEFAULT_SCREEN_MODE_HOTKEY.to_string(),
             loop_hotkey: DEFAULT_SCREEN_LOOP_HOTKEY.to_string(),
+            pages_max: DEFAULT_PAGES_MAX,
+            auto_solve: DEFAULT_AUTO_SOLVE,
             capture_fps: DEFAULT_CAPTURE_FPS,
             vision_model: DEFAULT_VISION_MODEL.to_string(),
             vision_detail: DEFAULT_VISION_DETAIL.to_string(),
@@ -63,7 +74,6 @@ impl Default for ScreenConfig {
             dedupe_threshold: DEFAULT_DEDUPE_THRESHOLD,
             max_tokens: DEFAULT_VISION_MAX_TOKENS,
             vision_prompt: DEFAULT_VISION_PROMPT.to_string(),
-            show_drag_handle: true,
         }
     }
 }
@@ -71,9 +81,11 @@ impl Default for ScreenConfig {
 impl ScreenConfig {
     pub fn normalized(mut self) -> Self {
         self.capture_hotkey = self.capture_hotkey.trim().to_string();
-        self.frame_hotkey = self.frame_hotkey.trim().to_string();
+        self.add_page_hotkey = self.add_page_hotkey.trim().to_string();
+        self.solve_hotkey = self.solve_hotkey.trim().to_string();
         self.mode_hotkey = self.mode_hotkey.trim().to_string();
         self.loop_hotkey = self.loop_hotkey.trim().to_string();
+        self.pages_max = self.pages_max.clamp(1, 10);
         self.vision_model = self.vision_model.trim().to_string();
         if self.vision_model.is_empty() {
             self.vision_model = DEFAULT_VISION_MODEL.to_string();
@@ -286,9 +298,12 @@ mod tests {
     fn screen_config_normalizes_values() {
         let cfg = ScreenConfig {
             capture_hotkey: "  CommandOrControl+Shift+Q  ".into(),
-            frame_hotkey: " CommandOrControl+Shift+W ".into(),
+            add_page_hotkey: " CommandOrControl+Shift+A ".into(),
+            solve_hotkey: " CommandOrControl+Shift+S ".into(),
             mode_hotkey: " CommandOrControl+Shift+1 ".into(),
             loop_hotkey: " CommandOrControl+Shift+L ".into(),
+            pages_max: 99,
+            auto_solve: false,
             capture_fps: 99.0,
             vision_model: "   ".into(),
             vision_detail: " Ultra ".into(),
@@ -296,13 +311,15 @@ mod tests {
             dedupe_threshold: 999,
             max_tokens: 5,
             vision_prompt: "   ".into(),
-            show_drag_handle: false,
         }
         .normalized();
         assert_eq!(cfg.capture_hotkey, "CommandOrControl+Shift+Q");
-        assert_eq!(cfg.frame_hotkey, "CommandOrControl+Shift+W");
+        assert_eq!(cfg.add_page_hotkey, "CommandOrControl+Shift+A");
+        assert_eq!(cfg.solve_hotkey, "CommandOrControl+Shift+S");
         assert_eq!(cfg.mode_hotkey, "CommandOrControl+Shift+1");
         assert_eq!(cfg.loop_hotkey, "CommandOrControl+Shift+L");
+        assert_eq!(cfg.pages_max, 10);
+        assert!(!cfg.auto_solve);
         assert_eq!(cfg.capture_fps, 4.0);
         assert_eq!(cfg.vision_model, DEFAULT_VISION_MODEL);
         assert_eq!(cfg.vision_detail, DEFAULT_VISION_DETAIL);
@@ -310,7 +327,32 @@ mod tests {
         assert_eq!(cfg.dedupe_threshold, 32);
         assert_eq!(cfg.max_tokens, 50);
         assert_eq!(cfg.vision_prompt, DEFAULT_VISION_PROMPT);
-        assert!(!cfg.show_drag_handle);
+    }
+
+    #[test]
+    fn legacy_frame_hotkey_maps_to_add_page() {
+        let legacy = r#"{ "frameHotkey": "CommandOrControl+Shift+W" }"#;
+        let parsed: ScreenConfig = serde_json::from_str(legacy).expect("legacy screen config");
+        assert_eq!(parsed.add_page_hotkey, "CommandOrControl+Shift+W");
+        assert_eq!(parsed.solve_hotkey, DEFAULT_SCREEN_SOLVE_HOTKEY);
+        assert_eq!(parsed.pages_max, DEFAULT_PAGES_MAX);
+        assert!(parsed.auto_solve);
+    }
+
+    #[test]
+    fn pages_max_clamps_to_supported_range() {
+        let low = ScreenConfig {
+            pages_max: 0,
+            ..ScreenConfig::default()
+        }
+        .normalized();
+        assert_eq!(low.pages_max, 1);
+        let high = ScreenConfig {
+            pages_max: 11,
+            ..ScreenConfig::default()
+        }
+        .normalized();
+        assert_eq!(high.pages_max, 10);
     }
 
     #[test]

@@ -87,12 +87,31 @@ export function captureAndSolve(): Promise<void> {
   return invoke<void>("capture_and_solve");
 }
 
-export function captureFrameOnly(): Promise<void> {
-  return invoke<void>("capture_frame_only");
+export function captureFrameOnly(): Promise<CaptureDto> {
+  return invoke<CaptureDto>("capture_frame_only");
 }
 
-export function startScreenLoop(): Promise<void> {
-  return invoke<void>("start_screen_loop");
+export function addPage(): Promise<void> {
+  return invoke<void>("add_page");
+}
+
+export function solvePages(): Promise<void> {
+  return invoke<void>("solve_pages");
+}
+
+export function resetPages(): Promise<void> {
+  return invoke<void>("reset_pages");
+}
+
+export function removePage(index: number): Promise<void> {
+  return invoke<void>("remove_page", { index });
+}
+
+export function startScreenLoop(fps?: number, autoSolve?: boolean): Promise<void> {
+  return invoke<void>("start_screen_loop", {
+    fps: fps ?? null,
+    autoSolve: autoSolve ?? null,
+  });
 }
 
 export function stopScreenLoop(): Promise<void> {
@@ -101,18 +120,6 @@ export function stopScreenLoop(): Promise<void> {
 
 export function toggleScreenLoop(): Promise<boolean> {
   return invoke<boolean>("toggle_screen_loop");
-}
-
-export function setClickThrough(clickThrough: boolean): Promise<void> {
-  return invoke<void>("set_click_through", { clickThrough });
-}
-
-export function enableDragHandle(): Promise<void> {
-  return invoke<void>("enable_drag_handle");
-}
-
-export function disableDragHandle(): Promise<void> {
-  return invoke<void>("disable_drag_handle");
 }
 
 export function setOverlayMode(mode: OverlayMode): Promise<void> {
@@ -129,6 +136,19 @@ export function enterScreenAssist(): Promise<void> {
 
 export function exitScreenAssist(): Promise<void> {
   return invoke<void>("exit_screen_assist");
+}
+
+export function exitScreenMode(): Promise<void> {
+  return invoke<void>("exit_screen_mode");
+}
+
+export function setScreenOverlayBounds(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): Promise<void> {
+  return invoke<void>("set_screen_overlay_bounds", { x, y, width, height });
 }
 
 export function screenReset(): Promise<void> {

@@ -100,20 +100,15 @@ async fn run(app: AppHandle, mut rx: mpsc::Receiver<PipelineCommand>) {
     }
 }
 
-/// Show the overlay and re-apply its runtime settings.
+/// Show the notes overlay and re-apply its runtime settings. While Screen
+/// Assist is open the notes overlay stays hidden; Screen Assist uses its own
+/// compact `screen-overlay` window.
 pub fn show_overlay(app: &AppHandle, cfg: &AppConfig) {
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
     let state = app.state::<AppState>();
     if state.overlay_mode() == OverlayMode::Screen {
-        // Screen Assist fills the primary display. A drag in progress keeps the
-        // overlay interactive even when click-through is the resting state.
-        let ignore_events = !state.is_interactive() && !state.drag_handle_enabled();
-        let _ = overlay.set_ignore_cursor_events(ignore_events);
-        let _ = overlay.set_always_on_top(true);
-        let _ = win32::apply_capture_protection(&overlay, cfg.capture_protection);
-        let _ = overlay.show();
         return;
     }
     let interactive = state.is_interactive();
@@ -123,19 +118,13 @@ pub fn show_overlay(app: &AppHandle, cfg: &AppConfig) {
     let _ = overlay.show();
 }
 
-/// Switch the overlay between click-through and mouse-interactive, then notify the UI.
-/// While Screen Assist is open the full-display overlay stays interactive and the
-/// choice is remembered for the notes overlay when Screen Assist exits.
+/// Switch the notes overlay between click-through and mouse-interactive, then notify the UI.
+/// While Screen Assist is open the choice is remembered for the notes overlay when it exits.
 pub fn apply_overlay_interactive(app: &AppHandle, interactive: bool) {
     let state = app.state::<AppState>();
     state.set_interactive_flag(interactive);
     if state.overlay_mode() == OverlayMode::Screen {
         state.update_saved_overlay_interactive(interactive);
-        if !state.drag_handle_enabled() {
-            if let Some(overlay) = app.get_webview_window("overlay") {
-                let _ = overlay.set_ignore_cursor_events(!interactive);
-            }
-        }
     } else if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(!interactive);
     }

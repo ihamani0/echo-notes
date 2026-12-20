@@ -1,6 +1,7 @@
 import { ControlWindow } from "./components/ControlWindow";
 import { Icon } from "./components/Icon";
 import { OverlayWindow } from "./components/OverlayWindow";
+import { ScreenOverlay } from "./components/ScreenOverlay";
 import { Spinner } from "./components/ui";
 import { useAppEvents } from "./hooks/useAppEvents";
 import { useAppStore } from "./store";
@@ -14,6 +15,19 @@ function BootSplash({ label }: { label: WindowLabel }) {
           <div className="flex items-center gap-2 text-xs text-zinc-400">
             <Spinner className="h-3.5 w-3.5 text-indigo-300" />
             Loading Echo Notes…
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (label === "screen-overlay") {
+    return (
+      <div className="flex h-full w-full items-stretch p-1.5">
+        <div className="flex h-full w-full items-center justify-center rounded-2xl border border-white/10 bg-[rgba(9,9,13,0.92)] shadow-card">
+          <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+            <Spinner className="h-3 w-3 text-indigo-300" />
+            Loading Screen Assist…
           </div>
         </div>
       </div>
@@ -38,5 +52,6 @@ export default function App({ label }: { label: WindowLabel }) {
   const hydrated = useAppStore((state) => state.hydrated);
 
   if (!hydrated) return <BootSplash label={label} />;
+  if (label === "screen-overlay") return <ScreenOverlay />;
   return label === "overlay" ? <OverlayWindow /> : <ControlWindow />;
 }

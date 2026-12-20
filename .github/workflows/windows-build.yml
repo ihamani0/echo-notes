@@ -63,16 +63,22 @@ jobs:
           $ErrorActionPreference = "Stop"
           $exe = Join-Path (Get-Location) "src-tauri\target\release\echonotes.exe"
           if (-not (Test-Path -LiteralPath $exe)) { throw "Release executable not found: $exe" }
-          $outFile = Join-Path $env:RUNNER_TEMP "selftest-screen.out"
-          $errFile = Join-Path $env:RUNNER_TEMP "selftest-screen.err"
-          $proc = Start-Process -FilePath $exe -ArgumentList "--selftest", "--screen" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-          $stdout = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw } else { "" }
-          $stderr = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { "" }
-          $combined = (@($stdout, $stderr) -join "`n").Trim()
-          if ($combined) { Write-Host $combined }
-          if ($proc.ExitCode -ne 0) { throw "Screen Assist selftest exited with code $($proc.ExitCode)." }
-          if ($combined -notmatch "SELFTEST_SCREEN_OK width=\d+ height=\d+ jpeg_bytes=\d+ hash=\d+") { throw "Screen Assist selftest did not report SELFTEST_SCREEN_OK." }
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Screen Assist selftest: ``$combined``"
+          function Invoke-ScreenSelftest {
+            param([string]$Label, [string[]]$Arguments, [int]$ExpectedPages)
+            $outFile = Join-Path $env:RUNNER_TEMP "selftest-$Label.out"
+            $errFile = Join-Path $env:RUNNER_TEMP "selftest-$Label.err"
+            $proc = Start-Process -FilePath $exe -ArgumentList $Arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $stdout = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw } else { "" }
+            $stderr = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { "" }
+            $combined = (@($stdout, $stderr) -join "`n").Trim()
+            if ($combined) { Write-Host $combined }
+            if ($proc.ExitCode -ne 0) { throw "Screen Assist selftest ($Label) exited with code $($proc.ExitCode)." }
+            $pattern = "SELFTEST_SCREEN_OK width=\d+ height=\d+ jpeg_bytes=\d+ ms=\d+ hash=\d+ pages=$ExpectedPages\b"
+            if ($combined -notmatch $pattern) { throw "Screen Assist selftest ($Label) did not report SELFTEST_SCREEN_OK with pages=$ExpectedPages." }
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Screen Assist selftest ($Label): ``$combined``"
+          }
+          Invoke-ScreenSelftest -Label "single" -Arguments @("--selftest", "--screen") -ExpectedPages 1
+          Invoke-ScreenSelftest -Label "multi" -Arguments @("--selftest", "--screen", "--multi") -ExpectedPages 2
 
       - name: Write installer checksum to summary
         run: |

@@ -6,13 +6,14 @@ import { useAppStore } from "../store";
 import type {
   AppConfig,
   CaptureFramePayload,
-  CursorPosPayload,
   ErrorPayload,
   FinalTranscriptPayload,
+  HoverStatePayload,
   InteractivePayload,
   LevelPayload,
   NotesCompletePayload,
   OverlayModePayload,
+  PagesUpdatedPayload,
   ScreenLoopPayload,
   SessionStartedPayload,
   SessionStoppedPayload,
@@ -73,6 +74,12 @@ export function useAppEvents(): void {
           register<OverlayModePayload>("overlay:mode", (payload) =>
             store().applyOverlayMode(payload.mode),
           ),
+          register<HoverStatePayload>("hover:state", (payload) =>
+            store().applyHoverState(payload),
+          ),
+          register<PagesUpdatedPayload>("pages:updated", (payload) =>
+            store().applyPagesUpdated(payload),
+          ),
           register<CaptureFramePayload>("capture:frame", (payload) =>
             store().applyCaptureFrame(payload),
           ),
@@ -85,9 +92,6 @@ export function useAppEvents(): void {
           register<VisionCompletePayload>("vision:complete", (payload) => {
             store().applyVisionComplete(payload);
           }),
-          register<CursorPosPayload>("cursor:pos", (payload) =>
-            store().setCursor({ x: payload.x, y: payload.y }),
-          ),
         ]);
 
         if (disposed) return;

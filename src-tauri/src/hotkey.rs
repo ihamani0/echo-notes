@@ -11,7 +11,8 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 enum Action {
     ToggleRecording,
     CaptureSolve,
-    CaptureFrame,
+    AddPage,
+    SolvePages,
     ToggleOverlayMode,
     ToggleScreenLoop,
 }
@@ -21,7 +22,8 @@ impl Action {
         match self {
             Self::ToggleRecording => "Global shortcut",
             Self::CaptureSolve => "Capture & Solve shortcut",
-            Self::CaptureFrame => "Capture Frame shortcut",
+            Self::AddPage => "Add page shortcut",
+            Self::SolvePages => "Solve pages shortcut",
             Self::ToggleOverlayMode => "Screen Assist toggle shortcut",
             Self::ToggleScreenLoop => "Screen loop shortcut",
         }
@@ -31,7 +33,8 @@ impl Action {
         match self {
             Self::ToggleRecording => "CommandOrControl+Shift+E",
             Self::CaptureSolve => "CommandOrControl+Shift+Q",
-            Self::CaptureFrame => "CommandOrControl+Shift+W",
+            Self::AddPage => "CommandOrControl+Shift+A",
+            Self::SolvePages => "CommandOrControl+Shift+S",
             Self::ToggleOverlayMode => "CommandOrControl+Shift+1",
             Self::ToggleScreenLoop => "CommandOrControl+Shift+L",
         }
@@ -103,7 +106,8 @@ fn validated_specs(cfg: &AppConfig) -> Result<Vec<(Action, Shortcut)>, String> {
     let entries = [
         (Action::ToggleRecording, cfg.global_shortcut.as_str()),
         (Action::CaptureSolve, cfg.screen.capture_hotkey.as_str()),
-        (Action::CaptureFrame, cfg.screen.frame_hotkey.as_str()),
+        (Action::AddPage, cfg.screen.add_page_hotkey.as_str()),
+        (Action::SolvePages, cfg.screen.solve_hotkey.as_str()),
         (Action::ToggleOverlayMode, cfg.screen.mode_hotkey.as_str()),
         (Action::ToggleScreenLoop, cfg.screen.loop_hotkey.as_str()),
     ];
@@ -189,9 +193,15 @@ async fn handle(app: &AppHandle, action: Action) {
                 events::emit_error(app, &err);
             }
         }
-        Action::CaptureFrame => {
-            if let Err(err) = commands::capture_frame_impl(app).await {
-                tracing::warn!("Capture Frame shortcut failed: {err}");
+        Action::AddPage => {
+            if let Err(err) = commands::add_page_impl(app).await {
+                tracing::warn!("Add page shortcut failed: {err}");
+                events::emit_error(app, &err);
+            }
+        }
+        Action::SolvePages => {
+            if let Err(err) = commands::solve_pages_impl(app).await {
+                tracing::warn!("Solve pages shortcut failed: {err}");
                 events::emit_error(app, &err);
             }
         }
@@ -237,13 +247,18 @@ mod tests {
     fn default_shortcuts_are_valid_and_unique() {
         let cfg = AppConfig::default();
         let specs = validated_specs(&cfg).expect("defaults valid");
-        assert_eq!(specs.len(), 5);
+        assert_eq!(specs.len(), 6);
     }
 
     #[test]
     fn duplicate_shortcuts_are_rejected() {
         let mut cfg = AppConfig::default();
         cfg.screen.capture_hotkey = cfg.global_shortcut.clone();
+        let err = validated_specs(&cfg).unwrap_err();
+        assert!(err.contains("Each shortcut must be unique"));
+
+        let mut cfg = AppConfig::default();
+        cfg.screen.solve_hotkey = cfg.screen.add_page_hotkey.clone();
         let err = validated_specs(&cfg).unwrap_err();
         assert!(err.contains("Each shortcut must be unique"));
     }
@@ -255,7 +270,13 @@ mod tests {
         assert!(validated_specs(&cfg).unwrap_err().contains("cannot be empty"));
 
         let mut cfg = AppConfig::default();
-        cfg.screen.frame_hotkey = "Q".into();
+        cfg.screen.add_page_hotkey = "A".into();
+        assert!(validated_specs(&cfg)
+            .unwrap_err()
+            .contains("needs Ctrl, Alt, or Win"));
+
+        let mut cfg = AppConfig::default();
+        cfg.screen.solve_hotkey = "S".into();
         assert!(validated_specs(&cfg)
             .unwrap_err()
             .contains("needs Ctrl, Alt, or Win"));

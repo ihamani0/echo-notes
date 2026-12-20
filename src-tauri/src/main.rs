@@ -6,7 +6,8 @@ fn main() {
     let selftest = args.iter().any(|arg| arg == "--selftest");
     let screen = args.iter().any(|arg| arg == "--screen");
     if selftest && screen {
-        std::process::exit(echonotes_lib::run_screen_selftest());
+        let multi = args.iter().any(|arg| arg == "--multi");
+        std::process::exit(echonotes_lib::run_screen_selftest(multi));
     }
     echonotes_lib::run()
 }

@@ -2,7 +2,9 @@ import { create } from "zustand";
 import type {
   AppConfig,
   CaptureFramePayload,
+  HoverStatePayload,
   OverlayMode,
+  PagesUpdatedPayload,
   ScreenSnapshot,
   SessionSnapshot,
   SessionStatus,
@@ -20,11 +22,6 @@ export interface Toast {
 }
 
 export type ControlTab = "session" | "general" | "audio" | "screen" | "overlay" | "advanced";
-
-export interface CursorPosition {
-  x: number;
-  y: number;
-}
 
 interface HydratePayload {
   config: AppConfig;
@@ -47,6 +44,8 @@ type SessionEvent =
 
 type ScreenEvent =
   | { type: "mode"; mode: OverlayMode }
+  | { type: "hover"; payload: HoverStatePayload }
+  | { type: "pages"; payload: PagesUpdatedPayload }
   | { type: "capture"; payload: CaptureFramePayload }
   | { type: "visionStarted" }
   | { type: "visionChunk"; text: string }
@@ -56,19 +55,22 @@ type ScreenEvent =
 
 export interface AppScreenState {
   overlayMode: OverlayMode;
-  /** `data:image/jpeg;base64,...` for the most recent capture preview. */
-  lastCapture: string | null;
-  captureWidth: number;
-  captureHeight: number;
-  cursor: CursorPosition;
+  /** Whether the cursor is over the compact Screen Assist card. */
+  hovered: boolean;
+  /** Number of captured Pages sent together to the vision model. */
+  pagesCount: number;
+  /** Small JPEG data URLs matching the Pages, for the popover. */
+  pageThumbs: string[];
+  /** 32×32 PNG data URL of the most recent capture, shown in the card header. */
+  captureThumb: string | null;
   visionText: string;
+  visionFullText: string;
   visionHeadline: string;
   visionDetail: string;
   visionStreaming: boolean;
   visionError: string | null;
   visionStartedAtMs: number | null;
   visionLastMs: number | null;
-  captureLastMs: number | null;
   loopActive: boolean;
 }
 
@@ -103,13 +105,14 @@ export interface AppStore extends AppScreenState {
   applyExported: (path: string) => void;
   clearNotesError: () => void;
   applyOverlayMode: (mode: OverlayMode) => void;
+  applyHoverState: (payload: HoverStatePayload) => void;
+  applyPagesUpdated: (payload: PagesUpdatedPayload) => void;
   applyCaptureFrame: (payload: CaptureFramePayload) => void;
   applyVisionStarted: () => void;
   applyVisionChunk: (text: string) => void;
   applyVisionComplete: (payload: VisionCompletePayload) => void;
   applyScreenLoop: (active: boolean) => void;
   resetScreenSession: () => void;
-  setCursor: (cursor: CursorPosition) => void;
   pushToast: (kind: ToastKind, message: string) => void;
   dismissToast: (id: number) => void;
 }
@@ -257,55 +260,44 @@ function mergePendingEvents(snapshot: SessionSnapshot | null): SessionState {
   return state;
 }
 
-function defaultCursor(): CursorPosition {
-  if (typeof window === "undefined") return { x: 720, y: 360 };
-  const width = window.innerWidth || 1280;
-  const height = window.innerHeight || 720;
-  return { x: Math.round(width * 0.62), y: Math.round(height * 0.3) };
-}
-
-function hiddenScreenState(overlayMode: OverlayMode, cursor: CursorPosition): AppScreenState {
+function hiddenScreenState(overlayMode: OverlayMode): AppScreenState {
   return {
     overlayMode,
-    lastCapture: null,
-    captureWidth: 0,
-    captureHeight: 0,
-    cursor,
+    hovered: false,
+    pagesCount: 0,
+    pageThumbs: [],
+    captureThumb: null,
     visionText: "",
+    visionFullText: "",
     visionHeadline: "",
     visionDetail: "",
     visionStreaming: false,
     visionError: null,
     visionStartedAtMs: null,
     visionLastMs: null,
-    captureLastMs: null,
     loopActive: false,
   };
 }
 
 function initialScreenState(): AppScreenState {
-  return hiddenScreenState("notes", defaultCursor());
+  return hiddenScreenState("notes");
 }
 
-function screenStateFromSnapshot(
-  snapshot: ScreenSnapshot,
-  overlayMode: OverlayMode,
-): AppScreenState {
-  const capture = snapshot.capture;
+function screenStateFromSnapshot(snapshot: ScreenSnapshot): AppScreenState {
   return {
-    overlayMode,
-    lastCapture: capture?.image ?? null,
-    captureWidth: capture?.width ?? 0,
-    captureHeight: capture?.height ?? 0,
-    cursor: defaultCursor(),
+    overlayMode: snapshot.mode,
+    hovered: false,
+    pagesCount: snapshot.pagesCount,
+    pageThumbs: snapshot.pageThumbs,
+    captureThumb: snapshot.captureThumb,
     visionText: snapshot.visionChunk,
+    visionFullText: snapshot.visionFullText,
     visionHeadline: snapshot.visionHeadline,
     visionDetail: snapshot.visionDetail,
     visionStreaming: snapshot.visionStreaming,
     visionError: snapshot.visionError,
     visionStartedAtMs: snapshot.visionStreaming ? Date.now() : null,
     visionLastMs: null,
-    captureLastMs: null,
     loopActive: snapshot.loopActive,
   };
 }
@@ -314,44 +306,44 @@ function reduceScreenEvent(state: AppScreenState, event: ScreenEvent): AppScreen
   switch (event.type) {
     case "mode": {
       if (event.mode === state.overlayMode) return state;
-      // Both entering and leaving Screen Assist reset its capture, answer, and
-      // screen loop on the backend; mirror that immediately.
-      return hiddenScreenState(event.mode, state.cursor);
+      // Both entering and leaving Screen Assist reset its Pages, capture
+      // preview, answer, and screen loop on the backend; mirror that immediately.
+      return hiddenScreenState(event.mode);
     }
-    case "capture": {
-      const { image, width, height, ms } = event.payload;
+    case "hover":
+      return { ...state, hovered: event.payload.inside };
+    case "pages":
       return {
         ...state,
-        lastCapture: image,
-        captureWidth: width,
-        captureHeight: height,
-        captureLastMs: Math.max(0, ms),
+        pagesCount: event.payload.count,
+        pageThumbs: event.payload.thumbs,
       };
-    }
-    case "visionStarted": {
+    case "capture":
+      return { ...state, captureThumb: event.payload.image };
+    case "visionStarted":
       return {
         ...state,
         visionStreaming: true,
         visionText: "",
+        visionFullText: "",
         visionHeadline: "",
         visionDetail: "",
         visionError: null,
         visionStartedAtMs: Date.now(),
         visionLastMs: null,
       };
-    }
-    case "visionChunk": {
+    case "visionChunk":
       if (!event.text) return state;
       return { ...state, visionStreaming: true, visionText: state.visionText + event.text };
-    }
     case "visionComplete": {
-      const { headline, detail, error } = event.payload;
-      const isClear = !headline && !detail && !error;
+      const { headline, detail, fullText, error } = event.payload;
+      const isClear = !headline && !detail && !fullText && !error;
       if (isClear) {
         return {
           ...state,
           visionStreaming: false,
           visionText: "",
+          visionFullText: "",
           visionHeadline: "",
           visionDetail: "",
           visionError: null,
@@ -368,6 +360,7 @@ function reduceScreenEvent(state: AppScreenState, event: ScreenEvent): AppScreen
         ...state,
         visionStreaming: false,
         visionText: error ? "" : state.visionText,
+        visionFullText: error ? "" : fullText,
         visionHeadline: headline,
         visionDetail: detail,
         visionError: error,
@@ -378,7 +371,7 @@ function reduceScreenEvent(state: AppScreenState, event: ScreenEvent): AppScreen
     case "loop":
       return { ...state, loopActive: event.active };
     case "reset":
-      return hiddenScreenState(state.overlayMode, state.cursor);
+      return hiddenScreenState(state.overlayMode);
   }
 }
 
@@ -434,9 +427,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     hydrate: ({ config, status, snapshot, interactive, overlayMode, screen }) => {
       const current = get();
       const merged = mergePendingEvents(snapshot);
-      const mergedScreen = mergePendingScreenEvents(
-        screenStateFromSnapshot(screen, overlayMode),
-      );
+      const mergedScreen = mergePendingScreenEvents(screenStateFromSnapshot(screen));
       const keepStatus = liveStatus;
       const keepConfig = liveConfig;
       const keepInteractive = liveInteractive;
@@ -451,6 +442,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         interactive: keepInteractive ? current.interactive : interactive,
         ...merged,
         ...mergedScreen,
+        overlayMode,
       });
     },
 
@@ -498,13 +490,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     clearNotesError: () => set({ notesError: null }),
 
     applyOverlayMode: (mode) => dispatchScreen({ type: "mode", mode }),
+    applyHoverState: (payload) => dispatchScreen({ type: "hover", payload }),
+    applyPagesUpdated: (payload) => dispatchScreen({ type: "pages", payload }),
     applyCaptureFrame: (payload) => dispatchScreen({ type: "capture", payload }),
     applyVisionStarted: () => dispatchScreen({ type: "visionStarted" }),
     applyVisionChunk: (text) => dispatchScreen({ type: "visionChunk", text }),
     applyVisionComplete: (payload) => dispatchScreen({ type: "visionComplete", payload }),
     applyScreenLoop: (active) => dispatchScreen({ type: "loop", active }),
     resetScreenSession: () => dispatchScreen({ type: "reset" }),
-    setCursor: (cursor) => set({ cursor }),
 
     pushToast: (kind, message) => {
       const text = message.trim();

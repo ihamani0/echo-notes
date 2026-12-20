@@ -19,10 +19,11 @@ pub const EVT_ERROR: &str = "error";
 pub const EVT_SCREEN_CAPTURE_FRAME: &str = "capture:frame";
 pub const EVT_SCREEN_RESET: &str = "screen:reset";
 pub const EVT_SCREEN_LOOP: &str = "screen:loop";
+pub const EVT_PAGES_UPDATED: &str = "pages:updated";
+pub const EVT_HOVER_STATE: &str = "hover:state";
 pub const EVT_VISION_STARTED: &str = "vision:started";
 pub const EVT_VISION_CHUNK: &str = "vision:chunk";
 pub const EVT_VISION_COMPLETE: &str = "vision:complete";
-pub const EVT_CURSOR_POS: &str = "cursor:pos";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TextPayload {
@@ -76,26 +77,30 @@ pub struct OverlayModePayload {
     pub mode: OverlayMode,
 }
 
+/// The most recent capture preview, as a 32×32 PNG data URL (`null` when cleared).
 #[derive(Debug, Clone, Serialize)]
 pub struct CaptureFramePayload {
-    pub image: String,
-    pub width: u32,
-    pub height: u32,
-    pub ts: String,
-    pub ms: u64,
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VisionCompletePayload {
     pub headline: String,
     pub detail: String,
+    pub full_text: String,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CursorPosPayload {
-    pub x: i32,
-    pub y: i32,
+pub struct PagesUpdatedPayload {
+    pub count: usize,
+    pub thumbs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HoverStatePayload {
+    pub inside: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,17 +196,8 @@ pub fn emit_overlay_mode(app: &AppHandle, mode: OverlayMode) {
     let _ = app.emit(EVT_OVERLAY_MODE, OverlayModePayload { mode });
 }
 
-pub fn emit_capture_frame(app: &AppHandle, image: String, width: u32, height: u32, ts: String, ms: u64) {
-    let _ = app.emit(
-        EVT_SCREEN_CAPTURE_FRAME,
-        CaptureFramePayload {
-            image,
-            width,
-            height,
-            ts,
-            ms,
-        },
-    );
+pub fn emit_capture_frame(app: &AppHandle, image: Option<String>) {
+    let _ = app.emit(EVT_SCREEN_CAPTURE_FRAME, CaptureFramePayload { image });
 }
 
 pub fn emit_screen_reset(app: &AppHandle) {
@@ -212,6 +208,20 @@ pub fn emit_screen_loop(app: &AppHandle, active: bool) {
     let _ = app.emit(EVT_SCREEN_LOOP, ScreenLoopPayload { active });
 }
 
+pub fn emit_pages_updated(app: &AppHandle, count: usize, thumbs: &[String]) {
+    let _ = app.emit(
+        EVT_PAGES_UPDATED,
+        PagesUpdatedPayload {
+            count,
+            thumbs: thumbs.to_vec(),
+        },
+    );
+}
+
+pub fn emit_hover_state(app: &AppHandle, inside: bool) {
+    let _ = app.emit(EVT_HOVER_STATE, HoverStatePayload { inside });
+}
+
 pub fn emit_vision_started(app: &AppHandle) {
     let _ = app.emit(EVT_VISION_STARTED, ());
 }
@@ -220,17 +230,20 @@ pub fn emit_vision_chunk(app: &AppHandle, text: &str) {
     let _ = app.emit(EVT_VISION_CHUNK, text.to_string());
 }
 
-pub fn emit_vision_complete(app: &AppHandle, headline: &str, detail: &str, error: Option<&str>) {
+pub fn emit_vision_complete(
+    app: &AppHandle,
+    headline: &str,
+    detail: &str,
+    full_text: &str,
+    error: Option<&str>,
+) {
     let _ = app.emit(
         EVT_VISION_COMPLETE,
         VisionCompletePayload {
             headline: headline.to_string(),
             detail: detail.to_string(),
+            full_text: full_text.to_string(),
             error: error.map(|s| s.to_string()),
         },
     );
-}
-
-pub fn emit_cursor_pos(app: &AppHandle, x: i32, y: i32) {
-    let _ = app.emit(EVT_CURSOR_POS, CursorPosPayload { x, y });
 }

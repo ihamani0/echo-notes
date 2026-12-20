@@ -39,12 +39,6 @@ impl ScreenCapture {
         Ok(rgb)
     }
 
-    /// Encode the full-resolution frame as JPEG with the given quality (1-100).
-    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, AppError> {
-        let rgb = self.to_rgb()?;
-        encode_rgb_jpeg(&rgb, self.width, self.height, quality)
-    }
-
     /// Encode a downscaled JPEG for the vision model (capped at `max_edge`).
     pub fn vision_jpeg(&self, max_edge: u32, quality: u8) -> Result<Vec<u8>, AppError> {
         let rgb = self.to_rgb()?;
@@ -52,21 +46,56 @@ impl ScreenCapture {
         if max_edge == 0 || largest <= max_edge {
             return encode_rgb_jpeg(&rgb, self.width, self.height, quality);
         }
-        let image = image::RgbImage::from_raw(self.width, self.height, rgb)
-            .ok_or_else(|| {
-                AppError::message("The captured display data could not be loaded for scaling.")
-            })?;
-        let scale = max_edge as f64 / largest as f64;
-        let width = ((self.width as f64 * scale).round() as u32).max(1);
-        let height = ((self.height as f64 * scale).round() as u32).max(1);
-        let resized = image::imageops::resize(
-            &image,
-            width,
-            height,
-            image::imageops::FilterType::Triangle,
-        );
-        encode_rgb_jpeg(resized.as_raw(), width, height, quality)
+        let (scaled, width, height) = resize_rgb(&rgb, self.width, self.height, max_edge)?;
+        encode_rgb_jpeg(&scaled, width, height, quality)
     }
+
+    /// Encode a small JPEG data URL thumbnail (capped at `max_edge`) for the Pages popover.
+    pub fn thumbnail_jpeg_data_url(&self, max_edge: u32, quality: u8) -> Result<String, AppError> {
+        let rgb = self.to_rgb()?;
+        let (scaled, width, height) = resize_rgb(&rgb, self.width, self.height, max_edge)?;
+        let jpeg = encode_rgb_jpeg(&scaled, width, height, quality)?;
+        Ok(jpeg_data_url(&jpeg))
+    }
+
+    /// Encode a small PNG data URL thumbnail (capped at `max_edge`) for the card header.
+    pub fn thumbnail_png_data_url(&self, max_edge: u32) -> Result<String, AppError> {
+        let rgb = self.to_rgb()?;
+        let (scaled, width, height) = resize_rgb(&rgb, self.width, self.height, max_edge)?;
+        let mut bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        encoder
+            .write_image(&scaled, width, height, ExtendedColorType::Rgb8)
+            .map_err(|err| {
+                AppError::message(format!("Could not encode the capture thumbnail: {err}"))
+            })?;
+        Ok(png_data_url(&bytes))
+    }
+}
+
+/// Downscale packed RGB pixels so the longest edge is at most `max_edge`.
+fn resize_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    max_edge: u32,
+) -> Result<(Vec<u8>, u32, u32), AppError> {
+    let image = image::RgbImage::from_raw(width, height, rgb.to_vec())
+        .ok_or_else(|| AppError::message("The captured display data could not be loaded for scaling."))?;
+    let largest = width.max(height);
+    if max_edge == 0 || largest <= max_edge {
+        return Ok((image.into_raw(), width, height));
+    }
+    let scale = max_edge as f64 / largest as f64;
+    let target_width = ((width as f64 * scale).round() as u32).max(1);
+    let target_height = ((height as f64 * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(
+        &image,
+        target_width,
+        target_height,
+        image::imageops::FilterType::Triangle,
+    );
+    Ok((resized.into_raw(), target_width, target_height))
 }
 
 fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, AppError> {
@@ -78,13 +107,7 @@ fn encode_rgb_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<V
     Ok(bytes)
 }
 
-/// Encode a captured frame as a JPEG data URL for the overlay.
-pub fn encode_jpeg_data_url(cap: &ScreenCapture, quality: u8) -> Result<String, AppError> {
-    let jpeg = cap.jpeg(quality)?;
-    Ok(jpeg_data_url(&jpeg))
-}
-
-/// Wrap encoded JPEG bytes as a data URL for the overlay.
+/// Wrap encoded JPEG bytes as a data URL for the vision request and selftest.
 pub fn jpeg_data_url(jpeg: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
     format!("data:image/jpeg;base64,{encoded}")
@@ -101,8 +124,7 @@ pub fn encode_png(cap: &ScreenCapture) -> Result<Vec<u8>, AppError> {
     Ok(bytes)
 }
 
-/// Encode a captured frame as a PNG data URL for the overlay.
-#[allow(dead_code)]
+/// Encode a captured frame as a PNG data URL.
 pub fn png_data_url(png: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
     format!("data:image/png;base64,{encoded}")
@@ -341,10 +363,10 @@ mod tests {
     #[test]
     fn jpeg_encoding_produces_a_jpeg_and_data_url() {
         let frame = sample(64, 48);
-        let jpeg = frame.jpeg(70).expect("jpeg");
+        let jpeg = frame.vision_jpeg(64, 70).expect("jpeg");
         assert!(jpeg.len() > 2);
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-        let url = encode_jpeg_data_url(&frame, 70).expect("data url");
+        let url = jpeg_data_url(&jpeg);
         assert!(url.starts_with("data:image/jpeg;base64,"));
     }
 
@@ -384,5 +406,26 @@ mod tests {
         let png = encode_png(&frame).expect("png");
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         assert!(png_data_url(&png).starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn thumbnails_are_small_data_urls() {
+        let frame = sample(640, 360);
+        let png_url = frame.thumbnail_png_data_url(32).expect("png thumb");
+        assert!(png_url.starts_with("data:image/png;base64,"));
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(png_url.trim_start_matches("data:image/png;base64,"))
+            .expect("base64 png");
+        let decoded = image::load_from_memory(&png_bytes).expect("decode png");
+        assert!(decoded.width().max(decoded.height()) <= 32);
+        assert_eq!((decoded.width(), decoded.height()), (32, 18));
+
+        let jpeg_url = frame.thumbnail_jpeg_data_url(160, 60).expect("jpeg thumb");
+        assert!(jpeg_url.starts_with("data:image/jpeg;base64,"));
+        let jpeg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(jpeg_url.trim_start_matches("data:image/jpeg;base64,"))
+            .expect("base64 jpeg");
+        let decoded = image::load_from_memory(&jpeg_bytes).expect("decode jpeg");
+        assert_eq!(decoded.width().max(decoded.height()), 160);
     }
 }
